@@ -1,6 +1,6 @@
 # Clear Air Check
 
-Compares India's official AQI (CPCB) with independent sources: the Copernicus CAMS model via Open-Meteo, WAQI and OpenAQ citizen sensors. Every source is recalculated on the Indian AQI scale.
+Shows air quality for Indian cities from non-government sources (the EU's Copernicus CAMS model via Open-Meteo, and citizen sensors on OpenAQ and PurpleAir) and checks it against the official CPCB figure. WAQI is shown for reference but not counted, since it mostly relays government stations. Every source is recalculated on the Indian AQI scale.
 
 ## How data flows
 

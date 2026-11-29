@@ -46,6 +46,33 @@
     return p ? p.label : id;
   }
 
+  // CPCB's own health statement for each band, plus a practical tip.
+  var ADVICE = {
+    good: ['Minimal impact.', 'Good day to be outside.'],
+    sat: ['Minor breathing discomfort for sensitive people.', 'Fine for most people. Sensitive groups can take it easy.'],
+    mod: ['Breathing discomfort for people with lung disease, asthma or heart disease.', 'If that’s you, cut down long or heavy outdoor exercise.'],
+    poor: ['Breathing discomfort for most people on long exposure.', 'Avoid long outdoor exercise. Children and older people should limit time outside.'],
+    vpoor: ['Respiratory illness on long exposure.', 'Stay indoors where you can. Wear an N95 mask outside and keep windows closed.'],
+    severe: ['Affects healthy people and seriously affects people with existing diseases.', 'Avoid going outside. Wear an N95 if you must, and run an air purifier if you have one.']
+  };
+
+  function independentAqi(sources) {
+    var v = SOURCES.filter(function (s) { return s.independent && sources[s.id] && sources[s.id].status === 'ok'; })
+      .map(function (s) { return sources[s.id].aqi; });
+    return v.length ? { aqi: Math.round(A.median(v)), n: v.length } : null;
+  }
+
+  var shareText = '';
+
+  function share() {
+    var url = location.href;
+    if (navigator.share) { navigator.share({ title: 'Clear Air Check', text: shareText, url: url }).catch(function () {}); return; }
+    var btn = $('shareBtn');
+    var done = function (ok) { if (btn) btn.textContent = ok ? 'Copied' : 'Couldn’t copy'; };
+    if (navigator.clipboard) navigator.clipboard.writeText(shareText + ' ' + url).then(function () { done(true); }, function () { done(false); });
+    else done(false);
+  }
+
   function srcById(id) { return SOURCES.filter(function (s) { return s.id === id; })[0]; }
 
   // ---------- rendering: current readings ----------
@@ -100,6 +127,13 @@
       msg = 'No source returned data for this location right now.';
     }
     if (msg) html += '<p class="verdict-msg">' + msg + '</p>';
+    if (indAqi != null) {
+      var adv = ADVICE[catOf(indAqi).key];
+      if (adv) html += '<p class="advice" style="border-left-color:var(--' + catOf(indAqi).key + ')"><strong>' + esc(adv[1]) + '</strong> <span class="muted">' + esc(adv[0]) + '</span></p>';
+      shareText = loc.name + ' air: independent AQI ' + indAqi + ' (' + catOf(indAqi).name + ')' +
+        (off ? ', government says ' + off.aqi + ' (' + catOf(off.aqi).name + ')' : '') + '.';
+      if (!pending) html += '<p class="share-row"><button class="link" id="shareBtn" type="button">Share this</button></p>';
+    }
     $('verdict').innerHTML = html;
   }
 
@@ -333,6 +367,35 @@
       ' · <button class="link" id="liveBtn" type="button">Check live now</button>');
   }
 
+  // Every city at once from the hourly data, worst air first.
+  function renderCities() {
+    var card = $('citiesCard');
+    if (!snapshot) { card.hidden = true; return; }
+    var rows = CITIES.map(function (city) {
+      var c = snapshot.cities[city.name];
+      if (!c) return null;
+      var ind = independentAqi(c.sources), g = c.sources.cpcb;
+      var gov = g && g.status === 'ok' ? g.aqi : null;
+      return { name: city.name, ind: ind && ind.aqi, gov: gov };
+    }).filter(function (r) { return r && (r.ind != null || r.gov != null); });
+    if (!rows.length) { card.hidden = true; return; }
+    rows.sort(function (a, b) { return (b.ind == null ? -1 : b.ind) - (a.ind == null ? -1 : a.ind); });
+    card.hidden = false;
+    $('citiesNote').textContent = 'From the hourly collection, ' + ago(new Date(snapshot.generated)) + '. Tap a city to open it.';
+    $('cities').innerHTML = '<thead><tr><th>City</th><th>Independent</th><th>Govt</th><th>Gap</th></tr></thead><tbody>' +
+      rows.map(function (r) {
+        var gap = '-';
+        if (r.ind != null && r.gov != null && r.ind > 0) {
+          var p = Math.round((r.gov - r.ind) / r.ind * 100);
+          gap = '<span class="' + (p <= -25 ? 'gap-low' : p >= 25 ? 'gap-high' : 'muted') + '">' +
+            (p > 0 ? '+' : p < 0 ? '−' : '') + Math.abs(p) + '%</span>';
+        }
+        var cur = current && current.name === r.name ? ' aria-current="true"' : '';
+        return '<tr' + cur + '><td><button class="link" type="button" data-city="' + esc(r.name) + '">' + esc(r.name) + '</button></td>' +
+          '<td>' + chip(r.ind) + '</td><td>' + chip(r.gov) + '</td><td>' + gap + '</td></tr>';
+      }).join('') + '</tbody>';
+  }
+
   function runLive(loc) {
     var my = ++runId;
     var k = keys();
@@ -361,6 +424,7 @@
     $('historyCard').hidden = !isCity;
 
     loadSnapshot(opts && opts.force).then(function () {
+      renderCities();
       if (my !== runId) return;
       var useSnap = !(opts && opts.live) && isCity && snapshot && snapshot.cities[loc.name] && snapshotAge() < STALE_HOURS;
       if (useSnap) showSnapshot(loc); else runLive(loc);
@@ -382,12 +446,16 @@
     sel.value = String(idx < 0 ? 0 : idx);
     sel.addEventListener('change', function () {
       if (sel.value === 'me') return;
-      var c = CITIES[+sel.value];
-      store('aqi.city', c.name);
-      try { history.replaceState(null, '', '?city=' + encodeURIComponent(c.name)); } catch (e) { /* file:// */ }
-      load(c);
+      openCity(CITIES[+sel.value]);
     });
     load(CITIES[+sel.value]);
+  }
+
+  function openCity(c) {
+    $('citySelect').value = String(CITIES.indexOf(c));
+    store('aqi.city', c.name);
+    try { history.replaceState(null, '', '?city=' + encodeURIComponent(c.name)); } catch (e) { /* file:// */ }
+    load(c);
   }
 
   function initLocate() {
@@ -418,6 +486,12 @@
     document.addEventListener('click', function (e) {
       if (e.target.closest('[data-open-settings]')) open();
       if (e.target.id === 'liveBtn' && current) { S.clearCache(); load(current, { live: true }); }
+      if (e.target.id === 'shareBtn') share();
+      var cityBtn = e.target.closest('[data-city]');
+      if (cityBtn) {
+        var c = CITIES.filter(function (x) { return x.name === cityBtn.getAttribute('data-city'); })[0];
+        if (c) { openCity(c); $('verdict').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+      }
     });
     dlg.addEventListener('close', function () {
       if (dlg.returnValue !== 'save') return;

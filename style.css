@@ -111,7 +111,7 @@ main { padding-top: 20px; padding-bottom: 24px; display: grid; gap: 18px; }
 .eyebrow { margin: 0 0 6px; text-transform: uppercase; letter-spacing: .08em; font-size: .75rem; color: var(--muted); font-weight: 600; }
 .big { display: flex; align-items: center; gap: 14px; }
 .big-num {
-  font-size: 3rem; font-weight: 800; line-height: 1; min-width: 92px; text-align: center;
+  font-size: 3rem; font-weight: 800; line-height: 1; min-width: 92px; flex-shrink: 0; text-align: center;
   padding: 10px 14px; border-radius: 14px; color: #fff; font-variant-numeric: tabular-nums;
 }
 .big-cat { font-size: 1.35rem; font-weight: 700; display: flex; flex-direction: column; }
@@ -241,3 +241,13 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 .hover-tip .key, .legend .key { width: 14px; height: 3px; border-radius: 2px; display: inline-block; margin-right: 6px; vertical-align: middle; background: var(--c); }
 .legend .key.official { height: 5px; }
 .hover-tip[hidden] { display: none; }
+
+/* health advice, share, all-cities table */
+.advice { margin: 12px 0 0; padding: 10px 12px; border-radius: 10px; background: var(--card-2, rgba(127,127,127,.08)); border-left: 4px solid var(--line); font-size: .95rem; }
+.advice .muted { display: block; margin-top: 2px; font-size: .85rem; }
+.share-row { margin: 10px 0 0; font-size: .9rem; }
+.cities tr[aria-current="true"] td { background: rgba(127,127,127,.1); }
+.gap-low { color: #d64545; font-weight: 700; }
+.gap-high { color: var(--muted); font-weight: 700; }
+.cities th, .cities td { padding: 8px 6px; }
+.cities td:first-child { white-space: normal; }
