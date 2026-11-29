@@ -57,9 +57,14 @@
   };
 
   function independentAqi(sources) {
-    var v = SOURCES.filter(function (s) { return s.independent && sources[s.id] && sources[s.id].status === 'ok'; })
-      .map(function (s) { return sources[s.id].aqi; });
-    return v.length ? { aqi: Math.round(A.median(v)), n: v.length } : null;
+    return S.independent(Object.keys(sources).map(function (id) { return Object.assign({ id: id }, sources[id]); }));
+  }
+
+  function howText(est) {
+    if (est.mode === 'model') return 'Satellite model only: no usable ground sensors nearby';
+    var n = est.nObs + ' ground sensor' + (est.nObs > 1 ? 's' : '');
+    if (est.mode === 'sensors') return 'From ' + n + ' (PM2.5 only)';
+    return 'Satellite model corrected with ' + n;
   }
 
   var shareText = '';
@@ -90,17 +95,20 @@
     var ok = results.filter(function (r) { return r.status === 'ok'; });
     var pending = results.some(function (r) { return r.status === 'loading'; });
     var off = results.filter(function (r) { return r.src.official && r.status === 'ok'; })[0];
-    var ind = ok.filter(function (r) { return r.src.independent; });
-    var indAqi = ind.length ? Math.round(A.median(ind.map(function (r) { return r.aqi; }))) : null;
-    var agInd = A.agreement(ind.map(function (r) { return { aqi: r.aqi }; }));
+    var est = S.independent(results);
+    var indAqi = est ? est.aqi : null;
 
     // Headline = the independent (non-government) estimate. Government figure sits beside it.
     var html = '<div class="verdict-head"><div><p class="eyebrow">' + esc(loc.name) + ' · Independent estimate</p>';
     if (indAqi != null) {
       var c = catOf(indAqi);
       html += '<div class="big"><span class="big-num ' + c.key + '">' + indAqi + '</span>' +
-        '<span class="big-cat">' + c.name + '<small>From ' + ind.length + ' non-government source' + (ind.length > 1 ? 's' : '') +
-        (agInd ? ' · ' + agInd.level.toLowerCase() + ' agreement' : '') + '</small></span></div>';
+        '<span class="big-cat">' + c.name + '<small>' + esc(howText(est)) + '</small></span></div>' +
+        '<p class="conf">Confidence: <strong class="conf-' + est.confidence.toLowerCase() + '">' + est.confidence + '</strong>' +
+        (est.range[0] != null && est.range[1] !== est.range[0] ? ' · likely AQI ' + est.range[0] + '–' + est.range[1] : '') +
+        ' · PM2.5 ' + Math.round(est.conc.pm25) + ' µg/m³ (24h)</p>';
+      if (est.offScale) html += '<p class="conf">Off the top of the scale: CPCB caps the index at 500, but PM2.5 is ' +
+        Math.round(est.conc.pm25) + ' µg/m³, ' + (est.conc.pm25 / 250).toFixed(1) + '× the Severe threshold.</p>';
     } else {
       html += '<div class="big"><span class="big-num none">' + (pending ? '…' : '-') + '</span></div>';
     }
@@ -118,11 +126,14 @@
       if (p >= 25) msg = 'The government figure is <strong>' + Math.round((1 - off.aqi / indAqi) * 100) + '% lower</strong> than what independent sources measure (' + off.aqi + ' vs ' + indAqi + ').';
       else if (p <= -25) msg = 'The government figure is <strong>higher</strong> than independent sources (' + off.aqi + ' vs ' + indAqi + ').';
       else msg = 'The government figure broadly <strong>matches</strong> independent sources (within ' + Math.abs(p) + '%).';
-      if (catOf(off.aqi).key !== catOf(indAqi).key) msg += ' That puts it in a different health category: <strong>' + catOf(off.aqi).name + '</strong> instead of <strong>' + catOf(indAqi).name + '</strong>.';
+      if (est.confidence === 'Low') msg += ' But the independent estimate is uncertain here (' + (est.mode === 'model' ? 'satellite model only' : 'few sensors nearby') + '), so treat this gap with caution.';
+      else if (catOf(off.aqi).key !== catOf(indAqi).key) msg += ' That puts it in a different health category: <strong>' + catOf(off.aqi).name + '</strong> instead of <strong>' + catOf(indAqi).name + '</strong>.';
     } else if (indAqi != null && !off && !pending) {
       msg = 'The government (CPCB) reading isn’t available right now, so there’s nothing to compare against yet.';
     } else if (pending) {
       msg = 'Checking sources…';
+    } else if (indAqi == null && off) {
+      msg = 'No independent source has data here right now, so only the government figure is available.';
     } else if (!ok.length) {
       msg = 'No source returned data for this location right now.';
     }
@@ -195,7 +206,8 @@
     renderVerdict(loc, results);
     renderScale(results);
     renderSources(results, mode);
-    renderTable(results);
+    var est = S.independent(results);
+    renderTable(est ? [{ src: { short: 'Estimate', id: 'independent' }, status: 'ok', subs: est.subs }].concat(results) : results);
   }
 
   // ---------- history (collected hourly) ----------
@@ -235,7 +247,8 @@
     var gaps = [];
     rows.forEach(function (r) {
       if (r.cpcb == null || r.cpcb <= 0) return;
-      var ind = A.median(SOURCES.filter(function (s) { return s.independent; }).map(function (s) { return r[s.id]; }));
+      var ind = r.independent != null ? r.independent :
+        A.median(SOURCES.filter(function (s) { return s.independent; }).map(function (s) { return r[s.id]; }));
       if (ind != null) gaps.push((ind - r.cpcb) / r.cpcb * 100);
     });
     if (!rows.length) return 'History builds up hour by hour once the collector is running.';
@@ -250,7 +263,8 @@
   function renderHistory(rows, cityName) {
     $('gapStat').innerHTML = gapSummary(rows, cityName);
     var el = $('history');
-    var series = SOURCES.filter(function (s) { return rows.some(function (r) { return r[s.id] != null; }); });
+    var series = [{ id: 'independent', short: 'Estimate', name: 'Independent estimate' }].concat(SOURCES)
+      .filter(function (s) { return rows.some(function (r) { return r[s.id] != null; }); });
     if (rows.length < 2 || !series.length) { el.innerHTML = ''; $('historyLegend').innerHTML = ''; return; }
 
     // Draw at the container's real width so labels stay readable on phones.
@@ -376,7 +390,7 @@
       if (!c) return null;
       var ind = independentAqi(c.sources), g = c.sources.cpcb;
       var gov = g && g.status === 'ok' ? g.aqi : null;
-      return { name: city.name, ind: ind && ind.aqi, gov: gov };
+      return { name: city.name, ind: ind && ind.aqi, low: ind && ind.confidence === 'Low', gov: gov };
     }).filter(function (r) { return r && (r.ind != null || r.gov != null); });
     if (!rows.length) { card.hidden = true; return; }
     rows.sort(function (a, b) { return (b.ind == null ? -1 : b.ind) - (a.ind == null ? -1 : a.ind); });
@@ -387,12 +401,13 @@
         var gap = '-';
         if (r.ind != null && r.gov != null && r.ind > 0) {
           var p = Math.round((r.gov - r.ind) / r.ind * 100);
-          gap = '<span class="' + (p <= -25 ? 'gap-low' : p >= 25 ? 'gap-high' : 'muted') + '">' +
+          gap = '<span class="' + (r.low ? 'muted' : p <= -25 ? 'gap-low' : p >= 25 ? 'gap-high' : 'muted') + '"' +
+            (r.low ? ' title="Low confidence: no ground sensors nearby"' : '') + '>' + (r.low ? '~' : '') +
             (p > 0 ? '+' : p < 0 ? '−' : '') + Math.abs(p) + '%</span>';
         }
         var cur = current && current.name === r.name ? ' aria-current="true"' : '';
         return '<tr' + cur + '><td><button class="link" type="button" data-city="' + esc(r.name) + '">' + esc(r.name) + '</button></td>' +
-          '<td>' + chip(r.ind) + '</td><td>' + chip(r.gov) + '</td><td>' + gap + '</td></tr>';
+          '<td>' + chip(r.ind) + (r.low ? ' <span class="muted small" title="Satellite model only, no ground sensors nearby">low conf.</span>' : '') + '</td><td>' + chip(r.gov) + '</td><td>' + gap + '</td></tr>';
       }).join('') + '</tbody>';
   }
 
