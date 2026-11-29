@@ -4,6 +4,7 @@
  * Fetches every source for every city server-side, then writes:
  *   aqi/data/latest.json             full snapshot the page loads instantly
  *   aqi/data/history/YYYY-MM.csv     one row per city per hour (for the history chart)
+ *   aqi/data/purpleair-hourly.json   each PurpleAir sensor's corrected hourly PM2.5, last 24h
  * Keys come from env: DATA_GOV_IN_KEY, WAQI_TOKEN, OPENAQ_KEY, PURPLEAIR_KEY (all optional).
  */
 'use strict';
@@ -22,7 +23,12 @@ const KEYS = {
   purpleair: process.env.PURPLEAIR_KEY || ''
 };
 const OUT = path.join(AQI_DIR, 'data');
-const COLS = S.SOURCES.map((s) => s.id);
+const COLS = ['independent', ...S.SOURCES.map((s) => s.id)];
+const PA_HIST = path.join(OUT, 'purpleair-hourly.json');
+
+// Each PurpleAir sensor's corrected hourly values for the last 24h (to build CPCB-style 24h averages).
+let paHistory = {};
+try { paHistory = JSON.parse(fs.readFileSync(PA_HIST, 'utf8')); } catch (e) { /* first run */ }
 
 async function collectCity(city) {
   const sources = {};
@@ -30,17 +36,19 @@ async function collectCity(city) {
     const key = src.keyName ? KEYS[src.keyName] : null;
     if (src.keyName && !key) { sources[src.id] = { status: 'nokey' }; continue; }
     try {
-      const r = await S.fetchers[src.id](city, key, { pause: 1100 });
+      const r = await S.fetchers[src.id](city, key, { pause: 1100, paHistory });
       sources[src.id] = {
         status: r.status, aqi: r.aqi ?? null, dominant: r.dominant ?? null, subs: r.subs || {},
         summary: r.summary || null, detail: r.detail || [], note: r.note || null,
+        conc: r.conc || undefined, obs: r.obs || undefined, notCounted: r.notCounted || undefined,
         time: r.time ? new Date(r.time).toISOString() : null
       };
     } catch (e) {
       sources[src.id] = { status: 'error', error: String(e.message || e) };
     }
   }
-  return sources;
+  const est = S.independent(Object.entries(sources).map(([id, r]) => Object.assign({ id }, r)));
+  return { sources, independent: est };
 }
 
 function writeHistory(hourIso, cities) {
@@ -61,7 +69,8 @@ function writeHistory(hourIso, cities) {
   }
   lines = lines.filter((l) => !l.startsWith(hourIso + ',')); // re-run in the same hour replaces it
   for (const [name, c] of Object.entries(cities)) {
-    const vals = COLS.map((id) => (c.sources[id].status === 'ok' ? c.sources[id].aqi : ''));
+    const vals = COLS.map((id) => id === 'independent' ? (c.independent && c.independent.aqi != null ? c.independent.aqi : '')
+      : (c.sources[id].status === 'ok' ? c.sources[id].aqi : ''));
     if (vals.some((v) => v !== '')) lines.push([hourIso, name, ...vals].join(','));
   }
   fs.writeFileSync(file, header + '\n' + lines.join('\n') + '\n');
@@ -71,17 +80,24 @@ function writeHistory(hourIso, cities) {
   const started = new Date();
   const cities = {};
   for (const city of S.CITIES) {
-    cities[city.name] = { lat: city.lat, lon: city.lon, sources: await collectCity(city) };
-    const summary = COLS.map((id) => {
+    cities[city.name] = Object.assign({ lat: city.lat, lon: city.lon }, await collectCity(city));
+    const summary = S.SOURCES.map((x) => x.id).map((id) => {
       const s = cities[city.name].sources[id];
       return id + '=' + (s.status === 'ok' ? s.aqi : s.status);
     }).join(' ');
-    console.log(city.name.padEnd(10), summary);
+    const est = cities[city.name].independent;
+    console.log(city.name.padEnd(10), 'independent=' + (est ? est.aqi + '(' + est.mode + ',' + est.confidence + ')' : '-'), summary);
   }
 
   fs.mkdirSync(OUT, { recursive: true });
   const snapshot = { generated: started.toISOString(), cities };
   fs.writeFileSync(path.join(OUT, 'latest.json'), JSON.stringify(snapshot));
+  const cutoff = Date.now() - 25 * 3600 * 1000; // forget sensors that stopped reporting
+  for (const id of Object.keys(paHistory)) {
+    paHistory[id] = paHistory[id].filter((p) => p[0] > cutoff);
+    if (!paHistory[id].length) delete paHistory[id];
+  }
+  fs.writeFileSync(PA_HIST, JSON.stringify(paHistory));
 
   const hour = new Date(started);
   hour.setUTCMinutes(0, 0, 0);

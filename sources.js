@@ -158,6 +158,11 @@
   }
 
   // ---------- Open-Meteo (Copernicus CAMS model) ----------
+  // Averaged the way CPCB does: 24h for PM, NO2, SO2; 8h for O3 and CO; at least 16 valid hours.
+  // O3 and CO are shown but not counted: CAMS strongly overestimates both over India,
+  // and since the AQI is the highest sub-index they would wrongly set the number.
+
+  var CAMS_NOT_COUNTED = ['o3', 'co'];
 
   function fetchCams(loc) {
     var url = 'https://air-quality-api.open-meteo.com/v1/air-quality?latitude=' + loc.lat + '&longitude=' + loc.lon +
@@ -169,34 +174,43 @@
       var now = Date.now() / 1000;
       var idx = [];
       h.time.forEach(function (t, i) { if (t <= now) idx.push(i); });
-      function avg(field, hours, skip) {
+      function avg(field, hours, skip, minHours) {
         var arr = h[field] || [];
         var end = idx.length - (skip || 0);
-        return A.mean(idx.slice(Math.max(0, end - hours), end).map(function (i) { return arr[i]; }));
+        var vals = idx.slice(Math.max(0, end - hours), end).map(function (i) { return arr[i]; })
+          .filter(function (v) { return typeof v === 'number' && isFinite(v); });
+        return vals.length >= (minHours || 1) ? A.mean(vals) : null;
       }
-      var co = avg('carbon_monoxide', 8);
+      var co = avg('carbon_monoxide', 8, 0, 6);
       var conc = {
-        pm25: avg('pm2_5', 24), pm10: avg('pm10', 24),
-        no2: avg('nitrogen_dioxide', 24), so2: avg('sulphur_dioxide', 24),
-        o3: avg('ozone', 8), co: co == null ? null : co / 1000 // µg/m³ → mg/m³
+        pm25: avg('pm2_5', 24, 0, 16), pm10: avg('pm10', 24, 0, 16),
+        no2: avg('nitrogen_dioxide', 24, 0, 16), so2: avg('sulphur_dioxide', 24, 0, 16),
+        o3: avg('ozone', 8, 0, 6), co: co == null ? null : co / 1000 // µg/m³ → mg/m³
       };
       // Latest hour vs. the 3 before it: is the air improving or worsening right now?
       var pmNow = avg('pm2_5', 1), pmPrev = avg('pm2_5', 3, 1);
       var nowAqi = A.subIndex('pm25', pmNow);
       var trend = pmNow == null || pmPrev == null ? '' :
         pmNow < pmPrev * 0.9 ? ' · improving ↓' : pmNow > pmPrev * 1.1 ? ' · worsening ↑' : ' · steady';
-      var base = {
+      var subs = subsFromConc(conc);
+      var counted = {};
+      Object.keys(subs).forEach(function (k) { if (CAMS_NOT_COUNTED.indexOf(k) < 0) counted[k] = subs[k]; });
+      var ov = A.overall(counted);
+      return {
+        status: ov ? 'ok' : 'empty', aqi: ov ? ov.aqi : null, dominant: ov ? ov.dominant : null,
+        subs: subs, notCounted: CAMS_NOT_COUNTED.filter(function (k) { return subs[k] != null; }),
+        conc: { pm25: round(conc.pm25, 1), pm10: round(conc.pm10, 1), no2: round(conc.no2, 1), so2: round(conc.so2, 1) },
         time: idx.length ? new Date(h.time[idx[idx.length - 1]] * 1000) : null,
-        summary: '24h model average',
+        summary: '24h model average (raw)',
         detail: [
           { text: 'Right now (PM2.5, latest hour)', meta: (nowAqi == null ? '-' : 'AQI ' + nowAqi + ' · ' + A.category(nowAqi).name) + trend },
           { text: 'PM2.5 (24h avg)', meta: round(conc.pm25, 1) + ' µg/m³' },
           { text: 'PM10 (24h avg)', meta: round(conc.pm10, 1) + ' µg/m³' },
           { text: 'Model grid point', meta: round(j.latitude, 2) + ', ' + round(j.longitude, 2) }
         ],
-        note: 'Regional estimate (~40 km grid); may smooth over local hotspots.'
+        note: 'Uncorrected model (~40 km grid). Over India it can be 2-3x off either way, so the headline corrects it with nearby ground sensors. ' +
+          'O₃ and CO not counted: the model overestimates them over India.'
       };
-      return finish(base, subsFromConc(conc));
     });
   }
 
@@ -267,8 +281,31 @@
       });
   }
 
-  // ---------- OpenAQ (citizen low-cost sensors) ----------
+  // ---------- OpenAQ (citizen sensors + non-government reference monitors) ----------
   // OpenAQ does not allow browser (CORS) requests, so this runs in the collector only.
+  // Uses hourly averages over the last 24h (CPCB-style, at least 16 hours), not "latest" readings.
+  // Government (CPCB/state board) stations are skipped: we already show those separately.
+  // US Embassy/Consulate monitors are reference-grade and non-government (for India) → trusted most.
+  // AirGradient sensors (PMS5003) are corrected with the EPA formula; other low-cost sensors are
+  // used as-is with low weight, since we can't tell how their provider processed them.
+
+  var REF_INDEPENDENT = /AirNow|Embassy|Consulate|StateAir|US Diplomatic/i;
+  var CORRECTABLE = /AirGradient|PurpleAir/i;
+
+  function openAqHours(api, H, sensorId, pause) {
+    var from = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    return sleep(pause).then(function () {
+      return getJSON(api + '/sensors/' + sensorId + '/hours?datetime_from=' + encodeURIComponent(from) + '&limit=48', H);
+    }).then(function (j) {
+      var byHour = {};
+      (j.results || []).forEach(function (r) {
+        var t = r.period && r.period.datetimeFrom && r.period.datetimeFrom.utc;
+        var v = num(r.value);
+        if (t && v != null && v >= 0) byHour[t.slice(0, 13)] = v;
+      });
+      return byHour;
+    });
+  }
 
   function fetchOpenAq(loc, key, opts) {
     var pause = (opts && opts.pause) || 0;
@@ -277,106 +314,157 @@
     var url = api + '/locations?coordinates=' + loc.lat + ',' + loc.lon + '&radius=' + (NEAR_KM * 1000) + '&limit=100';
     return getJSON(url, H).then(function (j) {
       var cutoff = Date.now() - 6 * 3600 * 1000;
-      var locs = (j.results || []).filter(function (l) {
-        var hasPm = (l.sensors || []).some(function (s) { return s.parameter && s.parameter.name === 'pm25'; });
+      var locs = (j.results || []).map(function (l) {
+        var who = ((l.provider && l.provider.name) || '') + ' ' + ((l.owner && l.owner.name) || '') + ' ' + (l.name || '');
+        var pm = (l.sensors || []).filter(function (s) { return s.parameter && s.parameter.name === 'pm25'; })[0];
+        var rh = (l.sensors || []).filter(function (s) { return s.parameter && s.parameter.name === 'relativehumidity'; })[0];
         var last = l.datetimeLast && l.datetimeLast.utc ? Date.parse(l.datetimeLast.utc) : 0;
-        return l.isMonitor === false && hasPm && last > cutoff && l.coordinates;
-      }).map(function (l) {
-        l._dist = A.distanceKm(loc.lat, loc.lon, l.coordinates.latitude, l.coordinates.longitude);
-        return l;
-      }).sort(function (a, b) { return a._dist - b._dist; }).slice(0, 6);
+        var cls = l.isMonitor ? (REF_INDEPENDENT.test(who) ? 'ref' : null) : (CORRECTABLE.test(who) ? 'sensor' : 'raw');
+        if (!pm || !cls || last < cutoff || !l.coordinates) return null;
+        return {
+          l: l, pmId: pm.id, rhId: rh && cls === 'sensor' ? rh.id : null, cls: cls,
+          who: (l.provider && l.provider.name) || '',
+          dist: A.distanceKm(loc.lat, loc.lon, l.coordinates.latitude, l.coordinates.longitude)
+        };
+      }).filter(function (x) { return x && x.dist <= NEAR_KM; }).sort(function (a, b) {
+        return (a.cls === 'ref' ? 0 : 1) - (b.cls === 'ref' ? 0 : 1) || a.dist - b.dist;
+      }).slice(0, 6);
 
-      if (!locs.length) return { status: 'empty', detail: [], note: 'No active citizen sensors within ' + NEAR_KM + ' km on OpenAQ.' };
+      if (!locs.length) return { status: 'empty', detail: [], note: 'No active non-government monitors or citizen sensors within ' + NEAR_KM + ' km on OpenAQ.' };
 
       // Sequential with a pause, to stay inside OpenAQ's rate limit.
       var out = [];
-      return locs.reduce(function (p, l) {
-        return p.then(function () { return sleep(pause); })
-          .then(function () { return getJSON(api + '/locations/' + l.id + '/latest', H); })
-          .then(function (lj) {
-            var params = {};
-            (l.sensors || []).forEach(function (s) { if (s.parameter) params[s.id] = s.parameter.name; });
-            var conc = {}, latest = null;
-            (lj.results || []).forEach(function (r) {
-              var pn = params[r.sensorsId];
-              var t = r.datetime && r.datetime.utc ? new Date(r.datetime.utc) : null;
-              if ((pn === 'pm25' || pn === 'pm10') && t && Date.now() - t < 3 * 3600 * 1000) {
-                conc[pn] = num(r.value);
-                if (!latest || t > latest) latest = t;
+      return locs.reduce(function (p, x) {
+        return p.then(function () { return openAqHours(api, H, x.pmId, pause); })
+          .then(function (pmH) {
+            return (x.rhId ? openAqHours(api, H, x.rhId, pause) : Promise.resolve({})).then(function (rhH) {
+              var hours = Object.keys(pmH);
+              if (hours.length < 16) return; // CPCB rule: a 24h average needs 16+ valid hours
+              var vals = hours.map(function (h) {
+                return x.cls === 'sensor' ? A.correctPurpleAir(pmH[h], rhH[h]) : pmH[h];
+              });
+              // Flatline check: a sensor stuck on one value for 6+ hours is broken.
+              var sorted = hours.slice().sort(), run = 1, stuck = false;
+              for (var i = 1; i < sorted.length; i++) {
+                run = pmH[sorted[i]] === pmH[sorted[i - 1]] ? run + 1 : 1;
+                if (run >= 6) stuck = true;
               }
+              if (stuck) return;
+              var c = A.mean(vals);
+              out.push({ x: x, pm25: c, aqi: A.subIndex('pm25', c), hours: hours.length,
+                time: new Date(sorted[sorted.length - 1] + ':00:00Z') });
             });
-            var subs = subsFromConc(conc), ov = A.overall(subs);
-            if (ov) out.push({ loc: l, subs: subs, aqi: ov.aqi, time: latest });
-          }, function () { /* skip one failing sensor */ });
+          }, function () { /* skip one failing location */ });
       }, Promise.resolve()).then(function () {
-        if (!out.length) return { status: 'empty', detail: [], note: 'Nearby sensors have no recent PM readings.' };
-        var base = {
-          time: latestOf(out),
-          summary: out.length === 1 ? '1 sensor' : 'Median of ' + out.length + ' sensors',
-          detail: out.map(function (s) {
-            var who = (s.loc.provider && s.loc.provider.name) || '';
-            return { text: s.loc.name || ('Sensor ' + s.loc.id), meta: round(s.loc._dist, 1) + ' km · AQI ' + s.aqi + (who ? ' · ' + who : '') };
+        if (!out.length) return { status: 'empty', detail: [], note: 'Nearby sensors don’t have 16+ hours of data in the last day.' };
+        var keep = A.robustKeep(out.map(function (s) { return s.pm25; }));
+        var ok = out.filter(function (s, i) { return keep[i]; });
+        var label = { ref: 'reference monitor', sensor: 'corrected', raw: 'uncorrected' };
+        var pm = Math.exp(A.median(ok.map(function (s) { return Math.log(Math.max(s.pm25, 0.1)); })));
+        var res = finish({
+          time: latestOf(ok),
+          summary: (ok.length === 1 ? '1 site' : 'Median of ' + ok.length + ' sites') + ' · 24h average',
+          detail: ok.map(function (s) {
+            return { text: s.x.l.name || ('Location ' + s.x.l.id),
+              meta: round(s.x.dist, 1) + ' km · AQI ' + s.aqi + ' · ' + label[s.x.cls] + (s.x.who ? ' · ' + s.x.who : '') };
           }),
-          note: 'Latest readings, not 24h averages. Low-cost sensors can read high in humid air.'
-        };
-        var res = finish(base, medianSubs(out.map(function (s) { return s.subs; })));
-        res.aqi = Math.round(A.median(out.map(function (s) { return s.aqi; })));
+          obs: ok.map(function (s) { return { pm25: round(s.pm25, 1), dist: round(s.x.dist, 1), cls: s.x.cls }; }),
+          note: '24-hour averages from hourly data (16+ hours required). Sensors stuck on one value are dropped.' +
+            (out.length > ok.length ? ' ' + (out.length - ok.length) + ' outlier(s) ignored.' : '')
+        }, { pm25: A.subIndex('pm25', pm) });
         return res;
       });
     });
   }
 
   // ---------- PurpleAir (citizen sensors) ----------
-  // Uses each outdoor sensor's own 24-hour PM2.5 average, which matches CPCB's 24h method.
+  // PurpleAir's API only gives raw readings, which read high in humid Indian air.
+  // For each outdoor sensor: check channels A and B agree, average them, apply the US EPA
+  // correction (the version that holds at very high levels) with the sensor's own humidity.
+  // The hourly collector keeps each sensor's corrected hourly values and averages the last
+  // 24 (needs 16+), which is how CPCB averages. Until then, and for live checks in the
+  // browser, it corrects each channel's 24h average instead (close, but approximate).
 
-  function dropOutliers(items) {
-    // With 4+ sensors, ignore any reading more than 3x away from the group median (likely faulty).
-    if (items.length < 4) return items;
-    var m = A.median(items.map(function (s) { return s.pm; }));
-    return items.filter(function (s) { return s.pm <= m * 3 && s.pm >= m / 3; });
-  }
-
-  function fetchPurpleAir(loc, key) {
+  function fetchPurpleAir(loc, key, opts) {
+    var hist = opts && opts.paHistory; // { sensorIndex: [[hourMs, corrected], ...] }, collector only
+    var hourMs = Math.floor(Date.now() / 3600000) * 3600000;
     var d = 0.23; // ~25 km box
-    var url = 'https://api.purpleair.com/v1/sensors?fields=name,latitude,longitude,pm2.5_24hour,pm2.5_60minute,last_seen' +
+    var url = 'https://api.purpleair.com/v1/sensors?fields=name,latitude,longitude,humidity,' +
+      'pm2.5_60minute_a,pm2.5_60minute_b,pm2.5_24hour_a,pm2.5_24hour_b,last_seen' +
       '&location_type=0&max_age=7200' +
       '&nwlng=' + (loc.lon - d) + '&nwlat=' + (loc.lat + d) + '&selng=' + (loc.lon + d) + '&selat=' + (loc.lat - d);
     return getJSON(url, { 'X-API-Key': key }).then(function (j) {
       var f = (j && j.fields) || [];
       var col = function (n) { return f.indexOf(n); };
+      var get = function (r, n) { return col(n) < 0 ? null : num(r[col(n)]); };
+      var abFail = 0, stuck = 0;
       var all = ((j && j.data) || []).map(function (r) {
-        var lat = num(r[col('latitude')]), lon = num(r[col('longitude')]);
+        var lat = get(r, 'latitude'), lon = get(r, 'longitude');
+        var id = String(r[col('sensor_index')]);
+        var rh = get(r, 'humidity');
+        var h1 = A.abMean(get(r, 'pm2.5_60minute_a'), get(r, 'pm2.5_60minute_b'));
+        var h24 = A.abMean(get(r, 'pm2.5_24hour_a'), get(r, 'pm2.5_24hour_b'));
+        if (h1 == null && h24 == null) { abFail++; return null; }
+        var c1 = h1 == null ? null : A.correctPurpleAir(h1, rh);
+        var pm = null, method = 'approx';
+        if (hist) {
+          var series = (hist[id] || []).filter(function (p) { return p[0] > hourMs - 24 * 3600000 && p[0] !== hourMs; });
+          if (c1 != null) series.push([hourMs, round(c1, 1)]);
+          hist[id] = series;
+          var last6 = series.slice(-6).map(function (p) { return p[1]; });
+          if (last6.length === 6 && last6.every(function (v) { return v === last6[0]; })) { stuck++; return null; }
+          if (series.length >= 16) { pm = A.mean(series.map(function (p) { return p[1]; })); method = 'hourly'; }
+        }
+        if (pm == null && h24 != null) pm = A.correctPurpleAir(h24, rh);
+        if (pm == null) return null;
         return {
-          name: r[col('name')] || ('Sensor ' + r[col('sensor_index')]),
-          pm: num(r[col('pm2.5_24hour')]), pm1h: num(r[col('pm2.5_60minute')]),
+          name: r[col('name')] || ('Sensor ' + id), pm: pm, method: method,
           dist: lat == null || lon == null ? Infinity : A.distanceKm(loc.lat, loc.lon, lat, lon),
-          time: num(r[col('last_seen')]) ? new Date(num(r[col('last_seen')]) * 1000) : null
+          time: get(r, 'last_seen') ? new Date(get(r, 'last_seen') * 1000) : null
         };
-      }).filter(function (s) { return s.pm != null && s.pm > 0 && s.pm < 1000 && s.dist <= NEAR_KM; });
+      }).filter(function (s) { return s && s.dist <= NEAR_KM; });
 
-      var ok = dropOutliers(all).sort(function (a, b) { return a.dist - b.dist; });
-      if (!ok.length) return { status: 'empty', detail: [], note: 'No outdoor PurpleAir sensors reporting within ' + NEAR_KM + ' km.' };
+      var keep = A.robustKeep(all.map(function (s) { return s.pm; }));
+      var ok = all.filter(function (s, i) { return keep[i]; }).sort(function (a, b) { return a.dist - b.dist; });
+      if (!ok.length) return { status: 'empty', detail: [], note: 'No outdoor PurpleAir sensors with good data within ' + NEAR_KM + ' km.' };
       ok.forEach(function (s) { s.aqi = A.subIndex('pm25', s.pm); });
+      var hourly = ok.filter(function (s) { return s.method === 'hourly'; }).length;
+      var pm = Math.exp(A.median(ok.map(function (s) { return Math.log(Math.max(s.pm, 0.1)); })));
 
       var base = {
         time: latestOf(ok),
-        summary: ok.length === 1 ? '1 sensor' : 'Median of ' + ok.length + ' sensors',
+        summary: (ok.length === 1 ? '1 sensor' : 'Median of ' + ok.length + ' sensors') + ' · corrected',
         detail: ok.slice(0, 8).map(function (s) {
           return { text: s.name, meta: round(s.dist, 1) + ' km · AQI ' + s.aqi };
         }),
-        note: 'Each sensor’s 24-hour PM2.5 average.' +
+        obs: ok.map(function (s) { return { pm25: round(s.pm, 1), dist: round(s.dist, 1), cls: 'sensor' }; }),
+        note: 'Corrected for humidity with the US EPA formula; channels A and B must agree. ' +
+          (hourly === ok.length ? '24h average of corrected hourly readings.' :
+            hourly ? hourly + ' of ' + ok.length + ' from corrected hourly readings, the rest approximate.' :
+            'Approximate 24h value (hourly history still building).') +
           (all.length > ok.length ? ' ' + (all.length - ok.length) + ' outlier sensor(s) ignored.' : '') +
-          ' Not corrected for humidity, so may read high on humid days.'
+          (abFail ? ' ' + abFail + ' sensor(s) dropped: channels disagree.' : '') +
+          (stuck ? ' ' + stuck + ' stuck sensor(s) dropped.' : '')
       };
       if (ok.length > 8) base.detail.push({ text: '+ ' + (ok.length - 8) + ' more sensors', meta: '' });
-      var res = finish(base, { pm25: Math.round(A.median(ok.map(function (s) { return s.aqi; }))) });
-      return res;
+      return finish(base, { pm25: A.subIndex('pm25', pm) });
     });
+  }
+
+  /** The independent estimate from a set of source results (shared by page and collector). */
+  function independent(results) {
+    var by = {};
+    results.forEach(function (r) { if (r && r.status === 'ok') by[r.id || (r.src && r.src.id)] = r; });
+    var model = by.cams ? by.cams.conc : null;
+    var obs = [];
+    SOURCES.forEach(function (s) { if (s.independent && by[s.id] && by[s.id].obs) obs = obs.concat(by[s.id].obs); });
+    return A.fuse(model, obs);
   }
 
   root.AQSources = {
     CITIES: CITIES, SOURCES: SOURCES, NEAR_KM: NEAR_KM,
     fetchers: { cpcb: fetchCpcb, cams: fetchCams, waqi: fetchWaqi, openaq: fetchOpenAq, purpleair: fetchPurpleAir },
+    independent: independent,
     clearCache: function () { cpcbCache = null; }
   };
 })(typeof window !== 'undefined' ? window : globalThis);

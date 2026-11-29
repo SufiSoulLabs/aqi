@@ -1,11 +1,18 @@
 # Clear Air Check
 
-Compares India's official AQI (CPCB) with independent sources: the Copernicus CAMS model via Open-Meteo, WAQI and OpenAQ citizen sensors. Every source is recalculated on the Indian AQI scale.
+Shows air quality for Indian cities from non-government sources (the EU's Copernicus CAMS model via Open-Meteo, and citizen sensors on OpenAQ and PurpleAir) and checks it against the official CPCB figure. WAQI is shown for reference but not counted, since it mostly relays government stations. Every source is recalculated on the Indian AQI scale.
+
+## How the independent estimate is calculated
+
+- **Sensors are corrected first.** PurpleAir and AirGradient readings get the US EPA humidity correction (the 5-piece version valid at high levels), after a channel A/B agreement check. Stuck sensors and outliers (too high or too low) are dropped.
+- **CPCB-style averaging.** 24h averages (8h for O₃/CO) with at least 16 hours of data.
+- **Model nudged by the ground.** The CAMS PM value is scaled by the distance-weighted ratio of nearby ground measurements to the model. US Embassy reference monitors count most, corrected sensors less, uncorrected ones least. With little ground data the estimate stays near the model and confidence drops. CAMS O₃ and CO are not counted (known overestimate over India).
+- Every estimate has a confidence level and a likely range. Code: `fuse()` in `aqi/aqi.js`.
 
 ## How data flows
 
 - `.github/workflows/collect-aqi.yml` runs `scripts/collect-aqi.js` every hour.
-- It writes `aqi/data/latest.json` (what the page shows) and `aqi/data/history/YYYY-MM.csv` (the 7-day chart).
+- It writes `aqi/data/latest.json` (what the page shows) and `aqi/data/history/YYYY-MM.csv` (the 7-day chart), plus `aqi/data/purpleair-hourly.json` (each sensor's last 24 corrected hours).
 - If that data is more than 3 hours old, or for "Use my location", the page checks live from the browser instead (Open-Meteo, plus CPCB and WAQI if the visitor added their own keys).
 
 ## Setup (one time)

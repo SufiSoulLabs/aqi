@@ -46,6 +46,38 @@
     return p ? p.label : id;
   }
 
+  // CPCB's own health statement for each band, plus a practical tip.
+  var ADVICE = {
+    good: ['Minimal impact.', 'Good day to be outside.'],
+    sat: ['Minor breathing discomfort for sensitive people.', 'Fine for most people. Sensitive groups can take it easy.'],
+    mod: ['Breathing discomfort for people with lung disease, asthma or heart disease.', 'If that’s you, cut down long or heavy outdoor exercise.'],
+    poor: ['Breathing discomfort for most people on long exposure.', 'Avoid long outdoor exercise. Children and older people should limit time outside.'],
+    vpoor: ['Respiratory illness on long exposure.', 'Stay indoors where you can. Wear an N95 mask outside and keep windows closed.'],
+    severe: ['Affects healthy people and seriously affects people with existing diseases.', 'Avoid going outside. Wear an N95 if you must, and run an air purifier if you have one.']
+  };
+
+  function independentAqi(sources) {
+    return S.independent(Object.keys(sources).map(function (id) { return Object.assign({ id: id }, sources[id]); }));
+  }
+
+  function howText(est) {
+    if (est.mode === 'model') return 'Satellite model only: no usable ground sensors nearby';
+    var n = est.nObs + ' ground sensor' + (est.nObs > 1 ? 's' : '');
+    if (est.mode === 'sensors') return 'From ' + n + ' (PM2.5 only)';
+    return 'Satellite model corrected with ' + n;
+  }
+
+  var shareText = '';
+
+  function share() {
+    var url = location.href;
+    if (navigator.share) { navigator.share({ title: 'Clear Air Check', text: shareText, url: url }).catch(function () {}); return; }
+    var btn = $('shareBtn');
+    var done = function (ok) { if (btn) btn.textContent = ok ? 'Copied' : 'Couldn’t copy'; };
+    if (navigator.clipboard) navigator.clipboard.writeText(shareText + ' ' + url).then(function () { done(true); }, function () { done(false); });
+    else done(false);
+  }
+
   function srcById(id) { return SOURCES.filter(function (s) { return s.id === id; })[0]; }
 
   // ---------- rendering: current readings ----------
@@ -63,17 +95,20 @@
     var ok = results.filter(function (r) { return r.status === 'ok'; });
     var pending = results.some(function (r) { return r.status === 'loading'; });
     var off = results.filter(function (r) { return r.src.official && r.status === 'ok'; })[0];
-    var ind = ok.filter(function (r) { return r.src.independent; });
-    var indAqi = ind.length ? Math.round(A.median(ind.map(function (r) { return r.aqi; }))) : null;
-    var agInd = A.agreement(ind.map(function (r) { return { aqi: r.aqi }; }));
+    var est = S.independent(results);
+    var indAqi = est ? est.aqi : null;
 
     // Headline = the independent (non-government) estimate. Government figure sits beside it.
     var html = '<div class="verdict-head"><div><p class="eyebrow">' + esc(loc.name) + ' · Independent estimate</p>';
     if (indAqi != null) {
       var c = catOf(indAqi);
       html += '<div class="big"><span class="big-num ' + c.key + '">' + indAqi + '</span>' +
-        '<span class="big-cat">' + c.name + '<small>From ' + ind.length + ' non-government source' + (ind.length > 1 ? 's' : '') +
-        (agInd ? ' · ' + agInd.level.toLowerCase() + ' agreement' : '') + '</small></span></div>';
+        '<span class="big-cat">' + c.name + '<small>' + esc(howText(est)) + '</small></span></div>' +
+        '<p class="conf">Confidence: <strong class="conf-' + est.confidence.toLowerCase() + '">' + est.confidence + '</strong>' +
+        (est.range[0] != null && est.range[1] !== est.range[0] ? ' · likely AQI ' + est.range[0] + '–' + est.range[1] : '') +
+        ' · PM2.5 ' + Math.round(est.conc.pm25) + ' µg/m³ (24h)</p>';
+      if (est.offScale) html += '<p class="conf">Off the top of the scale: CPCB caps the index at 500, but PM2.5 is ' +
+        Math.round(est.conc.pm25) + ' µg/m³, ' + (est.conc.pm25 / 250).toFixed(1) + '× the Severe threshold.</p>';
     } else {
       html += '<div class="big"><span class="big-num none">' + (pending ? '…' : '-') + '</span></div>';
     }
@@ -91,15 +126,25 @@
       if (p >= 25) msg = 'The government figure is <strong>' + Math.round((1 - off.aqi / indAqi) * 100) + '% lower</strong> than what independent sources measure (' + off.aqi + ' vs ' + indAqi + ').';
       else if (p <= -25) msg = 'The government figure is <strong>higher</strong> than independent sources (' + off.aqi + ' vs ' + indAqi + ').';
       else msg = 'The government figure broadly <strong>matches</strong> independent sources (within ' + Math.abs(p) + '%).';
-      if (catOf(off.aqi).key !== catOf(indAqi).key) msg += ' That puts it in a different health category: <strong>' + catOf(off.aqi).name + '</strong> instead of <strong>' + catOf(indAqi).name + '</strong>.';
+      if (est.confidence === 'Low') msg += ' But the independent estimate is uncertain here (' + (est.mode === 'model' ? 'satellite model only' : 'few sensors nearby') + '), so treat this gap with caution.';
+      else if (catOf(off.aqi).key !== catOf(indAqi).key) msg += ' That puts it in a different health category: <strong>' + catOf(off.aqi).name + '</strong> instead of <strong>' + catOf(indAqi).name + '</strong>.';
     } else if (indAqi != null && !off && !pending) {
       msg = 'The government (CPCB) reading isn’t available right now, so there’s nothing to compare against yet.';
     } else if (pending) {
       msg = 'Checking sources…';
+    } else if (indAqi == null && off) {
+      msg = 'No independent source has data here right now, so only the government figure is available.';
     } else if (!ok.length) {
       msg = 'No source returned data for this location right now.';
     }
     if (msg) html += '<p class="verdict-msg">' + msg + '</p>';
+    if (indAqi != null) {
+      var adv = ADVICE[catOf(indAqi).key];
+      if (adv) html += '<p class="advice" style="border-left-color:var(--' + catOf(indAqi).key + ')"><strong>' + esc(adv[1]) + '</strong> <span class="muted">' + esc(adv[0]) + '</span></p>';
+      shareText = loc.name + ' air: independent AQI ' + indAqi + ' (' + catOf(indAqi).name + ')' +
+        (off ? ', government says ' + off.aqi + ' (' + catOf(off.aqi).name + ')' : '') + '.';
+      if (!pending) html += '<p class="share-row"><button class="link" id="shareBtn" type="button">Share this</button></p>';
+    }
     $('verdict').innerHTML = html;
   }
 
@@ -161,7 +206,8 @@
     renderVerdict(loc, results);
     renderScale(results);
     renderSources(results, mode);
-    renderTable(results);
+    var est = S.independent(results);
+    renderTable(est ? [{ src: { short: 'Estimate', id: 'independent' }, status: 'ok', subs: est.subs }].concat(results) : results);
   }
 
   // ---------- history (collected hourly) ----------
@@ -201,7 +247,8 @@
     var gaps = [];
     rows.forEach(function (r) {
       if (r.cpcb == null || r.cpcb <= 0) return;
-      var ind = A.median(SOURCES.filter(function (s) { return s.independent; }).map(function (s) { return r[s.id]; }));
+      var ind = r.independent != null ? r.independent :
+        A.median(SOURCES.filter(function (s) { return s.independent; }).map(function (s) { return r[s.id]; }));
       if (ind != null) gaps.push((ind - r.cpcb) / r.cpcb * 100);
     });
     if (!rows.length) return 'History builds up hour by hour once the collector is running.';
@@ -216,7 +263,8 @@
   function renderHistory(rows, cityName) {
     $('gapStat').innerHTML = gapSummary(rows, cityName);
     var el = $('history');
-    var series = SOURCES.filter(function (s) { return rows.some(function (r) { return r[s.id] != null; }); });
+    var series = [{ id: 'independent', short: 'Estimate', name: 'Independent estimate' }].concat(SOURCES)
+      .filter(function (s) { return rows.some(function (r) { return r[s.id] != null; }); });
     if (rows.length < 2 || !series.length) { el.innerHTML = ''; $('historyLegend').innerHTML = ''; return; }
 
     // Draw at the container's real width so labels stay readable on phones.
@@ -333,6 +381,36 @@
       ' · <button class="link" id="liveBtn" type="button">Check live now</button>');
   }
 
+  // Every city at once from the hourly data, worst air first.
+  function renderCities() {
+    var card = $('citiesCard');
+    if (!snapshot) { card.hidden = true; return; }
+    var rows = CITIES.map(function (city) {
+      var c = snapshot.cities[city.name];
+      if (!c) return null;
+      var ind = independentAqi(c.sources), g = c.sources.cpcb;
+      var gov = g && g.status === 'ok' ? g.aqi : null;
+      return { name: city.name, ind: ind && ind.aqi, low: ind && ind.confidence === 'Low', gov: gov };
+    }).filter(function (r) { return r && (r.ind != null || r.gov != null); });
+    if (!rows.length) { card.hidden = true; return; }
+    rows.sort(function (a, b) { return (b.ind == null ? -1 : b.ind) - (a.ind == null ? -1 : a.ind); });
+    card.hidden = false;
+    $('citiesNote').textContent = 'From the hourly collection, ' + ago(new Date(snapshot.generated)) + '. Tap a city to open it.';
+    $('cities').innerHTML = '<thead><tr><th>City</th><th>Independent</th><th>Govt</th><th>Gap</th></tr></thead><tbody>' +
+      rows.map(function (r) {
+        var gap = '-';
+        if (r.ind != null && r.gov != null && r.ind > 0) {
+          var p = Math.round((r.gov - r.ind) / r.ind * 100);
+          gap = '<span class="' + (r.low ? 'muted' : p <= -25 ? 'gap-low' : p >= 25 ? 'gap-high' : 'muted') + '"' +
+            (r.low ? ' title="Low confidence: no ground sensors nearby"' : '') + '>' + (r.low ? '~' : '') +
+            (p > 0 ? '+' : p < 0 ? '−' : '') + Math.abs(p) + '%</span>';
+        }
+        var cur = current && current.name === r.name ? ' aria-current="true"' : '';
+        return '<tr' + cur + '><td><button class="link" type="button" data-city="' + esc(r.name) + '">' + esc(r.name) + '</button></td>' +
+          '<td>' + chip(r.ind) + (r.low ? ' <span class="muted small" title="Satellite model only, no ground sensors nearby">low conf.</span>' : '') + '</td><td>' + chip(r.gov) + '</td><td>' + gap + '</td></tr>';
+      }).join('') + '</tbody>';
+  }
+
   function runLive(loc) {
     var my = ++runId;
     var k = keys();
@@ -361,6 +439,7 @@
     $('historyCard').hidden = !isCity;
 
     loadSnapshot(opts && opts.force).then(function () {
+      renderCities();
       if (my !== runId) return;
       var useSnap = !(opts && opts.live) && isCity && snapshot && snapshot.cities[loc.name] && snapshotAge() < STALE_HOURS;
       if (useSnap) showSnapshot(loc); else runLive(loc);
@@ -382,12 +461,16 @@
     sel.value = String(idx < 0 ? 0 : idx);
     sel.addEventListener('change', function () {
       if (sel.value === 'me') return;
-      var c = CITIES[+sel.value];
-      store('aqi.city', c.name);
-      try { history.replaceState(null, '', '?city=' + encodeURIComponent(c.name)); } catch (e) { /* file:// */ }
-      load(c);
+      openCity(CITIES[+sel.value]);
     });
     load(CITIES[+sel.value]);
+  }
+
+  function openCity(c) {
+    $('citySelect').value = String(CITIES.indexOf(c));
+    store('aqi.city', c.name);
+    try { history.replaceState(null, '', '?city=' + encodeURIComponent(c.name)); } catch (e) { /* file:// */ }
+    load(c);
   }
 
   function initLocate() {
@@ -418,6 +501,12 @@
     document.addEventListener('click', function (e) {
       if (e.target.closest('[data-open-settings]')) open();
       if (e.target.id === 'liveBtn' && current) { S.clearCache(); load(current, { live: true }); }
+      if (e.target.id === 'shareBtn') share();
+      var cityBtn = e.target.closest('[data-city]');
+      if (cityBtn) {
+        var c = CITIES.filter(function (x) { return x.name === cityBtn.getAttribute('data-city'); })[0];
+        if (c) { openCity(c); $('verdict').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+      }
     });
     dlg.addEventListener('close', function () {
       if (dlg.returnValue !== 'save') return;
