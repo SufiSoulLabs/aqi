@@ -28,7 +28,8 @@
   var SOURCES = [
     { id: 'cpcb', name: 'CPCB (government)', short: 'Govt', kind: 'What the government reports', official: true, keyName: 'cpcb' },
     { id: 'cams', name: 'Open-Meteo · CAMS', short: 'Satellite', kind: 'Independent · satellite model (EU Copernicus)', official: false, independent: true },
-    { id: 'waqi', name: 'WAQI (aqicn.org)', short: 'WAQI', kind: 'Relays government stations · not counted', official: false, relay: true, keyName: 'waqi' },
+    { id: 'nasa', name: 'NASA · GEOS-CF', short: 'NASA', kind: 'Independent · satellite model (NASA)', official: false, independent: true, serverOnly: true },
+    { id: 'waqi', name: 'WAQI (aqicn.org)', short: 'WAQI', kind: 'Mostly relays government stations · only its independent ones count', official: false, relay: true, keyName: 'waqi' },
     { id: 'openaq', name: 'Citizen sensors · OpenAQ', short: 'OpenAQ', kind: 'Independent · citizen sensors', official: false, independent: true, keyName: 'openaq', serverOnly: true },
     { id: 'purpleair', name: 'Citizen sensors · PurpleAir', short: 'PurpleAir', kind: 'Independent · citizen sensors', official: false, independent: true, keyName: 'purpleair' }
   ];
@@ -229,8 +230,82 @@
     });
   }
 
+  // ---------- NASA GEOS-CF (second, independent model) ----------
+  // NASA's model comes as big netCDF files a browser can't read, so scripts/geoscf.py (run by
+  // the hourly job) stores each city's hourly values; this averages them the CPCB way.
+  // Collector only.
+
+  function fetchNasa(loc, key, opts) {
+    var hourly = opts && opts.nasaHourly;
+    if (!hourly) return Promise.resolve({ status: 'empty', detail: [], note: 'NASA model data wasn’t available for this run.' });
+    var hours = Object.keys(hourly).sort();
+    var nowH = new Date(Math.floor(Date.now() / 3600000) * 3600000).toISOString().slice(0, 13);
+    hours = hours.filter(function (h) { return h < nowH; });
+    var series = function (k, n) {
+      return hours.slice(-n).filter(function (h) { return Date.parse(h + ':00:00Z') > Date.now() - (n + 1) * 3600000; })
+        .map(function (h) { return hourly[h][loc.name] && hourly[h][loc.name][k]; })
+        .filter(function (v) { return typeof v === 'number' && isFinite(v); });
+    };
+    var avg = function (k, n, min) { var v = series(k, n); return v.length >= min ? A.mean(v) : null; };
+    var conc = { pm25: avg('pm25', 24, 16), pm10: avg('pm10', 24, 16), no2: avg('no2', 24, 16), so2: avg('so2', 24, 16),
+      o3: avg('o3', 8, 6), co: avg('co', 8, 6) };
+    var subs = subsFromConc(conc), counted = {};
+    Object.keys(subs).forEach(function (k) { if (CAMS_NOT_COUNTED.indexOf(k) < 0) counted[k] = subs[k]; });
+    var ov = A.overall(counted);
+    if (!ov) return Promise.resolve({ status: 'empty', detail: [], note: 'Not enough NASA model hours yet (needs 16 of the last 24).' });
+    var last = hours[hours.length - 1], g = hourly[last][loc.name] && hourly[last][loc.name].grid;
+    return Promise.resolve({
+      status: 'ok', aqi: ov.aqi, dominant: ov.dominant, subs: subs,
+      notCounted: CAMS_NOT_COUNTED.filter(function (k) { return subs[k] != null; }),
+      conc: { pm25: round(conc.pm25, 1), pm10: round(conc.pm10, 1), no2: round(conc.no2, 1), so2: round(conc.so2, 1) },
+      time: new Date(last + ':30:00Z'),
+      summary: '24h model average (raw)',
+      detail: [
+        { text: 'PM2.5 (24h avg)', meta: round(conc.pm25, 1) + ' µg/m³' },
+        { text: 'PM10 (24h avg)', meta: round(conc.pm10, 1) + ' µg/m³' },
+        { text: 'Model grid point', meta: g ? g[0] + ', ' + g[1] : '-' }
+      ],
+      note: 'NASA’s GEOS-CF model (~25 km grid), independent of the EU model. Combined with it as the background ' +
+        'that ground sensors then correct. O₃ and CO not counted, as for the EU model.'
+    });
+  }
+
+  // Combine the two models (geometric mean). If they disagree, the background is less certain.
+  function combineModels(list) {
+    list = list.filter(function (m) { return m && m.pm25 > 0; });
+    if (!list.length) return null;
+    if (list.length === 1) return list[0];
+    var out = {};
+    ['pm25', 'pm10', 'no2', 'so2'].forEach(function (k) {
+      var v = list.map(function (m) { return m[k]; }).filter(function (x) { return x > 0; });
+      if (v.length) out[k] = Math.exp(A.mean(v.map(Math.log)));
+    });
+    var half = Math.abs(Math.log(list[0].pm25 / list[1].pm25)) / 2;
+    out.logSd = Math.sqrt(0.6 * 0.6 + half * half); // 0.8 for one model; two that agree: 0.6
+    out.n = list.length;
+    return out;
+  }
+
   // ---------- WAQI (aqicn.org) ----------
   // Sub-indices are on the US scale; PM values are back-converted to concentrations.
+  // WAQI mostly relays government stations, which are NOT counted. But it also carries
+  // non-government monitors: US Embassy/Consulate stations and citizen networks (e.g.
+  // AirGradient). Each station is classified by its data credits; only those count.
+  // They're current readings (not 24h averages), so they get lower weight than
+  // OpenAQ/PurpleAir 24h data.
+
+  var WAQI_REF = /U\.?\s?S\.?\s*(Embassy|Consulate|Department of State|Mission)|AirNow|StateAir|Embassy|Consulate/i;
+  var WAQI_GOV = /CPCB|Central Pollution|Pollution Control|PCB\b|\bIMD\b|Meteorolog|SAFAR|IITM|Ministry|Municipal|Corporation|Government|Govt|Smart City|DPCC|Board/i;
+  var WAQI_CITIZEN = /AirGradient|PurpleAir|Sensor\.?\s?Community|luftdaten|Smart\s?Citizen|Kaatru|AirNet|aqi\.in|Purelogic|Citizen|Clarity|Airveda|Atmos|Respirer|Kaiterra|Open\s?Seneca/i;
+  var WAQI_HINT = /Embassy|Consulate|AirGradient|IIT|Universit|College|Institute|School/i; // always look at these
+
+  function waqiKind(name, attrib) {
+    var a = attrib.join(' | ');
+    if (WAQI_REF.test(a) || WAQI_REF.test(name)) return 'ref';
+    if (WAQI_GOV.test(a)) return 'gov';
+    if (WAQI_CITIZEN.test(a)) return 'citizen';
+    return 'unknown';
+  }
 
   function parseWaqiFeed(d, loc) {
     var iaqi = d.iaqi || {};
@@ -240,29 +315,37 @@
       pm10: iaqi.pm10 ? A.usAqiToConc('pm10', num(iaqi.pm10.v)) : null
     };
     var subs = subsFromConc(conc), ov = A.overall(subs);
+    var name = (d.city && d.city.name) || 'Station';
+    var attrib = (d.attributions || []).map(function (a) { return a.name; }).filter(Boolean)
+      .filter(function (n) { return !/World Air Quality Index/i.test(n); });
     return {
-      name: (d.city && d.city.name) || 'Station',
+      name: name, conc: conc,
+      lat: geo.length === 2 ? num(geo[0]) : null, lon: geo.length === 2 ? num(geo[1]) : null,
       dist: geo.length === 2 ? A.distanceKm(loc.lat, loc.lon, num(geo[0]), num(geo[1])) : null,
       subs: subs, aqi: ov ? ov.aqi : null,
       time: d.time && d.time.iso ? new Date(d.time.iso) : null,
-      attrib: (d.attributions || []).map(function (a) { return a.name; }).filter(Boolean)
+      attrib: attrib, kind: waqiKind(name, attrib)
     };
   }
 
-  function fetchWaqi(loc, key) {
+  function fetchWaqi(loc, key, opts) {
+    var maxFeeds = (opts && opts.maxFeeds) || 6;
     var tok = '?token=' + encodeURIComponent(key);
     var d = 0.25; // ~25 km box
     var box = (loc.lat - d) + ',' + (loc.lon - d) + ',' + (loc.lat + d) + ',' + (loc.lon + d);
     return getJSON('https://api.waqi.info/v2/map/bounds' + tok + '&latlng=' + box + '&networks=all')
       .then(function (j) {
         if (!j || j.status !== 'ok') throw new Error((j && j.data) || 'WAQI error');
-        var uids = (j.data || [])
+        var near = (j.data || [])
           .filter(function (s) { return num(s.aqi) != null; })
-          .map(function (s) { return { uid: s.uid, dist: A.distanceKm(loc.lat, loc.lon, s.lat, s.lon) }; })
+          .map(function (s) {
+            return { uid: s.uid, name: (s.station && s.station.name) || '', dist: A.distanceKm(loc.lat, loc.lon, s.lat, s.lon) };
+          })
           .filter(function (s) { return s.dist <= NEAR_KM; })
-          .sort(function (a, b) { return a.dist - b.dist; })
-          .slice(0, 5)
-          .map(function (s) { return '@' + s.uid; });
+          .sort(function (a, b) { return a.dist - b.dist; });
+        // The nearest stations, plus any whose name suggests a non-government monitor.
+        var pick = near.slice(0, maxFeeds).concat(near.slice(maxFeeds).filter(function (s) { return WAQI_HINT.test(s.name); }).slice(0, 6));
+        var uids = pick.map(function (s) { return '@' + s.uid; });
         if (!uids.length) uids = ['geo:' + loc.lat + ';' + loc.lon]; // nearest station anywhere
         return Promise.allSettled(uids.map(function (u) {
           return getJSON('https://api.waqi.info/feed/' + u + '/' + tok).then(function (f) {
@@ -273,25 +356,36 @@
       })
       .then(function (settled) {
         var st = settled.filter(function (s) { return s.status === 'fulfilled'; }).map(function (s) { return s.value; });
+        var fresh = Date.now() - 3 * 3600 * 1000;
         var ok = st.filter(function (s) { return s.aqi != null && s.dist != null && s.dist <= FALLBACK_KM; });
         if (!ok.length) {
           var far = st.filter(function (s) { return s.dist != null; })[0];
           return { status: 'empty', detail: [], note: far ? 'Nearest WAQI station is ' + round(far.dist) + ' km away, too far to compare.' : 'No WAQI station data nearby.' };
         }
         ok.sort(function (a, b) { return a.dist - b.dist; });
-        var attrib = [];
-        ok.forEach(function (s) { s.attrib.forEach(function (a) { if (attrib.indexOf(a) < 0) attrib.push(a); }); });
-        var govLinked = attrib.some(function (n) { return /CPCB|Central Pollution|Pollution Control|PCB/i.test(n); });
+        var indep = ok.filter(function (s) {
+          return (s.kind === 'ref' || s.kind === 'citizen') && s.conc.pm25 != null && s.dist <= NEAR_KM && s.time && s.time.getTime() > fresh;
+        });
+        var relay = ok.filter(function (s) { return indep.indexOf(s) < 0; });
+        var label = { ref: 'US Embassy/Consulate · counted', citizen: 'citizen sensor · counted', gov: 'government', unknown: 'source unclear' };
         var base = {
           time: latestOf(ok),
-          summary: ok.length === 1 ? '1 station' : 'Median of ' + ok.length + ' stations',
-          detail: ok.map(function (s) { return { text: s.name, meta: round(s.dist, 1) + ' km · AQI ' + s.aqi }; }),
-          note: (govLinked ?
-            'Mostly republishes government station data: a pipeline cross-check, not an independent measurement. ' : '') +
+          summary: (relay.length ? 'Median of ' + relay.length + ' relayed station' + (relay.length > 1 ? 's' : '') : 'Independent stations only') +
+            (indep.length ? ' · ' + indep.length + ' independent counted' : ''),
+          detail: ok.map(function (s) {
+            return { text: s.name, meta: round(s.dist, 1) + ' km · AQI ' + s.aqi + ' · ' + label[s.kind] };
+          }),
+          obs: indep.map(function (s) {
+            return { pm25: round(s.conc.pm25, 1), dist: round(s.dist, 1), cls: s.kind === 'ref' ? 'sensor' : 'raw',
+              lat: s.lat, lon: s.lon, src: 'waqi' };
+          }),
+          note: 'The headline WAQI number is mostly government stations relayed, so it isn’t counted. ' +
+            (indep.length ? indep.length + ' non-government station(s) here are counted in the independent estimate (current readings, lower weight). ' : '') +
             'Values back-converted from the US scale (approximate).'
         };
-        var res = finish(base, medianSubs(ok.map(function (s) { return s.subs; })));
-        res.aqi = Math.round(A.median(ok.map(function (s) { return s.aqi; })));
+        var use = relay.length ? relay : ok;
+        var res = finish(base, medianSubs(use.map(function (s) { return s.subs; })));
+        res.aqi = Math.round(A.median(use.map(function (s) { return s.aqi; })));
         return res;
       });
   }
@@ -395,7 +489,8 @@
             return { text: s.x.l.name || ('Location ' + s.x.l.id),
               meta: round(s.x.dist, 1) + ' km · AQI ' + s.aqi + ' · ' + label[s.x.cls] + (s.x.who ? ' · ' + s.x.who : '') };
           }),
-          obs: ok.map(function (s) { return { pm25: round(s.pm25, 1), dist: round(s.x.dist, 1), cls: s.x.cls }; }),
+          obs: ok.map(function (s) { return { pm25: round(s.pm25, 1), dist: round(s.x.dist, 1), cls: s.x.cls,
+            lat: s.x.l.coordinates.latitude, lon: s.x.l.coordinates.longitude, src: 'openaq' }; }),
           note: '24-hour averages from hourly data (16+ hours required). Sensors stuck on one value are dropped.' +
             (out.length > ok.length ? ' ' + (out.length - ok.length) + ' outlier(s) ignored.' : '')
         }, { pm25: A.subIndex('pm25', pm) });
@@ -501,7 +596,7 @@
         if (pm == null && h24 != null) pm = A.correctPurpleAir(h24, rh);
         if (pm == null) return null;
         return {
-          name: r[col('name')] || ('Sensor ' + id), pm: pm, method: method,
+          name: r[col('name')] || ('Sensor ' + id), pm: pm, method: method, lat: lat, lon: lon,
           dist: lat == null || lon == null ? Infinity : A.distanceKm(loc.lat, loc.lon, lat, lon),
           time: get(r, 'last_seen') ? new Date(get(r, 'last_seen') * 1000) : null
         };
@@ -520,7 +615,7 @@
         detail: ok.slice(0, 8).map(function (s) {
           return { text: s.name, meta: round(s.dist, 1) + ' km · AQI ' + s.aqi };
         }),
-        obs: ok.map(function (s) { return { pm25: round(s.pm, 1), dist: round(s.dist, 1), cls: 'sensor' }; }),
+        obs: ok.map(function (s) { return { pm25: round(s.pm, 1), dist: round(s.dist, 1), cls: 'sensor', lat: s.lat, lon: s.lon, src: 'purpleair' }; }),
         note: 'Corrected for humidity with the US EPA formula; channels A and B must agree. ' +
           (hourly === ok.length ? '24h average of corrected hourly readings.' :
             hourly ? hourly + ' of ' + ok.length + ' from corrected hourly readings, the rest approximate.' :
@@ -538,15 +633,23 @@
   function independent(results) {
     var by = {};
     results.forEach(function (r) { if (r && r.status === 'ok') by[r.id || (r.src && r.src.id)] = r; });
-    var model = by.cams ? by.cams.conc : null;
+    var model = combineModels([by.cams && by.cams.conc, by.nasa && by.nasa.conc]);
     var obs = [];
-    SOURCES.forEach(function (s) { if (s.independent && by[s.id] && by[s.id].obs) obs = obs.concat(by[s.id].obs); });
+    // Best data first (24h corrected), so a monitor seen twice keeps its better copy.
+    ['purpleair', 'openaq', 'waqi'].forEach(function (id) {
+      ((by[id] && by[id].obs) || []).forEach(function (o) {
+        var dup = o.lat != null && obs.some(function (p) {
+          return p.lat != null && A.distanceKm(o.lat, o.lon, p.lat, p.lon) < 0.3;
+        });
+        if (!dup) obs.push(o);
+      });
+    });
     return A.fuse(model, obs);
   }
 
   root.AQSources = {
     CITIES: CITIES, SOURCES: SOURCES, NEAR_KM: NEAR_KM,
-    fetchers: { cpcb: fetchCpcb, cams: fetchCams, waqi: fetchWaqi, openaq: fetchOpenAq, purpleair: fetchPurpleAir },
+    fetchers: { cpcb: fetchCpcb, cams: fetchCams, nasa: fetchNasa, waqi: fetchWaqi, openaq: fetchOpenAq, purpleair: fetchPurpleAir },
     independent: independent, cpcbViaOpenAq: fetchCpcbViaOpenAq,
     clearCache: function () { cpcbCache = null; oaqLocCache = {}; }
   };

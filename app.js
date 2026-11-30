@@ -64,10 +64,11 @@
   }
 
   function howText(est) {
-    if (est.mode === 'model') return 'Satellite model only: no usable ground sensors nearby';
+    var models = est.models > 1 ? 'Two satellite models' : 'Satellite model';
+    if (est.mode === 'model') return models + ' only: no usable ground sensors nearby';
     var n = est.nObs + ' ground sensor' + (est.nObs > 1 ? 's' : '');
     if (est.mode === 'sensors') return 'From ' + n + ' (PM2.5 only)';
-    return 'Satellite model corrected with ' + n;
+    return models + ' corrected with ' + n;
   }
 
   var shareText = '';
@@ -164,7 +165,8 @@
 
   function sourceBody(r, mode) {
     if (r.status === 'loading') return '<p class="muted">Loading…</p>';
-    if (r.status === 'serveronly') return '<p class="muted">Collected hourly by the site’s server. OpenAQ doesn’t allow live checks from a browser.</p>';
+    if (r.status === 'serveronly') return '<p class="muted">Collected hourly by the site’s server. ' +
+      (r.src.id === 'nasa' ? 'NASA’s model files are too large to load in a browser.' : 'OpenAQ doesn’t allow live checks from a browser.') + '</p>';
     if (r.status === 'nokey') {
       return mode === 'snapshot' ?
         '<p class="muted">Not set up on the hourly collector yet.</p>' :

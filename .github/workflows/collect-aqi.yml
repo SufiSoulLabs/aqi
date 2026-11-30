@@ -23,6 +23,15 @@ jobs:
         with:
           node-version: 20
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: NASA model (GEOS-CF)
+        run: |
+          pip install -q netCDF4 numpy
+          python scripts/geoscf.py
+
       - name: Collect
         env:
           DATA_GOV_IN_KEY: ${{ secrets.DATA_GOV_IN_KEY }}
