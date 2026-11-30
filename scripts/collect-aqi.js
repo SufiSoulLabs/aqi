@@ -47,6 +47,19 @@ async function collectCity(city) {
       sources[src.id] = { status: 'error', error: String(e.message || e) };
     }
   }
+  // data.gov.in blocks requests from outside India: get the same stations from OpenAQ instead.
+  if (sources.cpcb.status !== 'ok' && KEYS.openaq) {
+    try {
+      const r = await S.cpcbViaOpenAq(city, KEYS.openaq, { pause: 1100 });
+      if (r.status === 'ok' || sources.cpcb.status === 'nokey') {
+        sources.cpcb = {
+          status: r.status, aqi: r.aqi ?? null, dominant: r.dominant ?? null, subs: r.subs || {},
+          summary: r.summary || null, detail: r.detail || [], note: r.note || null,
+          time: r.time ? new Date(r.time).toISOString() : null
+        };
+      }
+    } catch (e) { /* keep the original CPCB error */ }
+  }
   const est = S.independent(Object.entries(sources).map(([id, r]) => Object.assign({ id }, r)));
   return { sources, independent: est };
 }

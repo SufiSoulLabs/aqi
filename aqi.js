@@ -249,8 +249,11 @@
     var ov = overall(subs);
 
     // Uncertainty (log scale): what's left of the model's error + scatter between observations.
+    // The last term grows when the model and the sensors disagree with each other (e.g. one
+    // sensor reading 4x the model): then we can't be sure which is right.
     var u = Math.sqrt(Math.pow((hasModel ? 1 - s : 0) * MODEL_LOG_SD, 2) +
-      (obs.length ? sd * sd / Math.max(nEff, 1) + OBS_LOG_FLOOR * OBS_LOG_FLOOR : 0));
+      (obs.length ? sd * sd / Math.max(nEff, 1) + OBS_LOG_FLOOR * OBS_LOG_FLOOR : 0) +
+      (hasModel && obs.length ? s * (1 - s) * L * L : 0));
     var rangeAqi = function (mult) {
       var sub = Object.assign({}, subs, { pm25: subIndex('pm25', pm25 * mult) });
       if (subs.pm10 != null) sub.pm10 = subIndex('pm10', conc.pm10 * mult);

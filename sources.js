@@ -48,20 +48,30 @@
 
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
-  function getJSON(url, headers) {
+  function getJSONOnce(url, headers) {
     var ctl = new AbortController();
     var t = setTimeout(function () { ctl.abort(); }, 25000);
     return fetch(url, { headers: headers || {}, signal: ctl.signal })
       .then(function (r) {
-        if (!r.ok) throw new Error('HTTP ' + r.status);
+        if (!r.ok) { var e = new Error('HTTP ' + r.status); e.status = r.status; throw e; }
         return r.json();
       })
       .catch(function (e) {
         if (e.name === 'AbortError') throw new Error('request timed out');
-        if (e instanceof TypeError) throw new Error('blocked or unreachable (network or CORS)');
+        if (e instanceof TypeError) { var n = new Error('blocked or unreachable (network or CORS)'); n.network = true; throw n; }
         throw e;
       })
       .finally(function () { clearTimeout(t); });
+  }
+
+  // Retries brief network failures, rate limits (429) and server errors, waiting a little longer each time.
+  function getJSON(url, headers, tries) {
+    tries = tries == null ? 3 : tries;
+    return getJSONOnce(url, headers).catch(function (e) {
+      var retry = e.network || e.status === 429 || e.status >= 500 || e.message === 'request timed out';
+      if (!retry || tries <= 1) throw e;
+      return sleep(e.status === 429 ? 8000 : 2500).then(function () { return getJSON(url, headers, tries - 1); });
+    });
   }
 
   function subsFromConc(conc) {
@@ -109,13 +119,18 @@
   }
 
   function cpcbRecords(key) {
-    if (cpcbCache && Date.now() - cpcbCache.t < 10 * 60000) return Promise.resolve(cpcbCache.records);
+    if (cpcbCache && Date.now() - cpcbCache.t < 10 * 60000) {
+      return cpcbCache.error ? Promise.reject(cpcbCache.error) : Promise.resolve(cpcbCache.records);
+    }
     return getJSON('https://api.data.gov.in/resource/' + CPCB_RESOURCE +
       '?api-key=' + encodeURIComponent(key) + '&format=json&limit=5000')
       .then(function (j) {
         if (!j || !Array.isArray(j.records)) throw new Error((j && j.message) || 'unexpected response');
         cpcbCache = { t: Date.now(), records: j.records };
         return j.records;
+      }, function (e) {
+        if (e.network) cpcbCache = { t: Date.now(), error: e }; // blocked: don't retry for every city
+        throw e;
       });
   }
 
@@ -307,12 +322,24 @@
     });
   }
 
+  var OPENAQ_API = 'https://api.openaq.org/v3';
+  var oaqLocCache = {};
+
+  function openAqLocations(loc, key) {
+    var url = OPENAQ_API + '/locations?coordinates=' + loc.lat + ',' + loc.lon + '&radius=' + (NEAR_KM * 1000) + '&limit=100';
+    var c = oaqLocCache[url];
+    if (c && Date.now() - c.t < 10 * 60000) return c.p;
+    var p = getJSON(url, { 'X-API-Key': key });
+    oaqLocCache[url] = { t: Date.now(), p: p };
+    p.catch(function () { delete oaqLocCache[url]; });
+    return p;
+  }
+
   function fetchOpenAq(loc, key, opts) {
     var pause = (opts && opts.pause) || 0;
     var H = { 'X-API-Key': key };
-    var api = 'https://api.openaq.org/v3';
-    var url = api + '/locations?coordinates=' + loc.lat + ',' + loc.lon + '&radius=' + (NEAR_KM * 1000) + '&limit=100';
-    return getJSON(url, H).then(function (j) {
+    var api = OPENAQ_API;
+    return openAqLocations(loc, key).then(function (j) {
       var cutoff = Date.now() - 6 * 3600 * 1000;
       var locs = (j.results || []).map(function (l) {
         var who = ((l.provider && l.provider.name) || '') + ' ' + ((l.owner && l.owner.name) || '') + ' ' + (l.name || '');
@@ -372,6 +399,62 @@
           note: '24-hour averages from hourly data (16+ hours required). Sensors stuck on one value are dropped.' +
             (out.length > ok.length ? ' ' + (out.length - ok.length) + ' outlier(s) ignored.' : '')
         }, { pm25: A.subIndex('pm25', pm) });
+        return res;
+      });
+    });
+  }
+
+  // ---------- CPCB stations via OpenAQ (fallback for the government figure) ----------
+  // data.gov.in refuses requests from outside India (e.g. GitHub's servers). OpenAQ carries the
+  // same government stations, so the collector can rebuild CPCB's PM-based AQI from their
+  // hourly data: 24h averages with 16+ hours, per station, then the median station.
+
+  function fetchCpcbViaOpenAq(loc, key, opts) {
+    var pause = (opts && opts.pause) || 0;
+    var H = { 'X-API-Key': key };
+    return openAqLocations(loc, key).then(function (j) {
+      var cutoff = Date.now() - 6 * 3600 * 1000;
+      var gov = (j.results || []).map(function (l) {
+        var who = ((l.provider && l.provider.name) || '') + ' ' + ((l.owner && l.owner.name) || '') + ' ' + (l.name || '');
+        var last = l.datetimeLast && l.datetimeLast.utc ? Date.parse(l.datetimeLast.utc) : 0;
+        if (!l.isMonitor || REF_INDEPENDENT.test(who) || last < cutoff || !l.coordinates) return null;
+        var find = function (n) { return (l.sensors || []).filter(function (s) { return s.parameter && s.parameter.name === n; })[0]; };
+        var pm25 = find('pm25'), pm10 = find('pm10');
+        if (!pm25 && !pm10) return null;
+        return { l: l, pm25: pm25, pm10: pm10,
+          dist: A.distanceKm(loc.lat, loc.lon, l.coordinates.latitude, l.coordinates.longitude) };
+      }).filter(function (x) { return x && x.dist <= NEAR_KM; })
+        .sort(function (a, b) { return a.dist - b.dist; }).slice(0, 4);
+      if (!gov.length) return { status: 'empty', detail: [], note: 'No government station within ' + NEAR_KM + ' km on OpenAQ.' };
+
+      var out = [];
+      return gov.reduce(function (p, x) {
+        return p.then(function () {
+          var subs = {};
+          var one = function (sensor, id) {
+            if (!sensor) return Promise.resolve();
+            return openAqHours(OPENAQ_API, H, sensor.id, pause).then(function (byHour) {
+              var v = Object.keys(byHour).map(function (h) { return byHour[h]; });
+              if (v.length >= 16) subs[id] = A.subIndex(id, A.mean(v));
+            });
+          };
+          return one(x.pm25, 'pm25').then(function () { return one(x.pm10, 'pm10'); }).then(function () {
+            var ov = A.overall(subs);
+            if (ov) out.push({ name: x.l.name || ('Station ' + x.l.id), dist: x.dist, subs: subs, aqi: ov.aqi,
+              time: x.l.datetimeLast && x.l.datetimeLast.utc ? new Date(x.l.datetimeLast.utc) : null });
+          }, function () { /* skip one failing station */ });
+        });
+      }, Promise.resolve()).then(function () {
+        if (!out.length) return { status: 'empty', detail: [], note: 'Government stations nearby don’t have 16+ hours of PM data.' };
+        var base = {
+          time: latestOf(out),
+          summary: (out.length === 1 ? '1 station' : 'Median of ' + out.length + ' stations') + ' · via OpenAQ',
+          detail: out.map(function (s) { return { text: s.name, meta: round(s.dist, 1) + ' km · AQI ' + s.aqi }; }),
+          note: 'Government stations’ own readings, relayed by OpenAQ (data.gov.in blocks requests from outside India). ' +
+            'Recalculated from PM2.5 and PM10 with CPCB’s 24h method; CPCB’s published figure can differ slightly.'
+        };
+        var res = finish(base, medianSubs(out.map(function (s) { return s.subs; })));
+        res.aqi = Math.round(A.median(out.map(function (s) { return s.aqi; })));
         return res;
       });
     });
@@ -464,7 +547,7 @@
   root.AQSources = {
     CITIES: CITIES, SOURCES: SOURCES, NEAR_KM: NEAR_KM,
     fetchers: { cpcb: fetchCpcb, cams: fetchCams, waqi: fetchWaqi, openaq: fetchOpenAq, purpleair: fetchPurpleAir },
-    independent: independent,
-    clearCache: function () { cpcbCache = null; }
+    independent: independent, cpcbViaOpenAq: fetchCpcbViaOpenAq,
+    clearCache: function () { cpcbCache = null; oaqLocCache = {}; }
   };
 })(typeof window !== 'undefined' ? window : globalThis);

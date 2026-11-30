@@ -75,7 +75,7 @@
         <li><strong>Averaged like CPCB.</strong> 24-hour averages for PM, NO₂ and SO₂, 8-hour for O₃ and CO, and at least 16 hours of data for a 24-hour value. The model's O₃ and CO aren't counted, because it overestimates both over India and they could wrongly set the AQI.</li>
         <li><strong>Honest about uncertainty.</strong> Every estimate comes with a confidence level and a likely range. Very high pollution isn't hidden: when PM2.5 is beyond the top of the scale we say so, rather than stopping at 500 or dropping readings.</li>
         <li><strong>Side by side, never blended.</strong> Every source keeps its own number, timestamp and distance so you can judge it.</li>
-        <li><strong>Collected every hour.</strong> A scheduled job fetches every source server-side and saves the results, which builds the history above. If that data is more than 3 hours old, the page checks live from your browser instead.</li>
+        <li><strong>Collected every hour.</strong> A scheduled job fetches every source server-side and saves the results, which builds the history above. GitHub doesn't always run it on time, so the page says how old the data is. If it's more than 8 hours old, the page checks live from your browser instead (satellite model only, since sensor data needs the server).</li>
       </ol>
       <h3>Caveats</h3>
       <ul>

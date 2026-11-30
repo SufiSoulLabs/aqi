@@ -13,7 +13,8 @@ Shows air quality for Indian cities from non-government sources (the EU's Copern
 
 - `.github/workflows/collect-aqi.yml` runs `scripts/collect-aqi.js` every hour.
 - It writes `aqi/data/latest.json` (what the page shows) and `aqi/data/history/YYYY-MM.csv` (the 7-day chart), plus `aqi/data/purpleair-hourly.json` (each sensor's last 24 corrected hours).
-- If that data is more than 3 hours old, or for "Use my location", the page checks live from the browser instead (Open-Meteo, plus CPCB and WAQI if the visitor added their own keys).
+- GitHub's scheduler often runs it only every 6–9 hours. The page keeps showing saved data (labelled with its age) for up to 8 hours.
+- If that data is more than 8 hours old, or for "Use my location", the page checks live from the browser instead (Open-Meteo, plus CPCB and WAQI if the visitor added their own keys).
 
 ## Setup (one time)
 
