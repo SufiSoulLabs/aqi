@@ -400,11 +400,30 @@
 
   var REF_INDEPENDENT = /AirNow|Embassy|Consulate|StateAir|US Diplomatic/i;
   var CORRECTABLE = /AirGradient|PurpleAir/i;
+  // Government stations. OpenAQ doesn't always flag them as monitors, but their names end in the
+  // agency: "ITO, Delhi - CPCB", "Talkatora Garden, Delhi - DPCC", "Bandra, Mumbai - MPCB", "... - IITM".
+  var GOV_NAME = /\s[-–]\s*(CPCB|DPCC|IMD|IITM|SAFAR|NEERI|[A-Z]{0,6}PCB|[A-Z]{0,6}PCC)\s*$|Pollution Control|CAAQM/i;
+  var GOV_PROVIDER = /CPCB|caaqm|Central Pollution|Pollution Control|India Meteorolog|IITM|SAFAR/i;
+
+  function isGovLocation(l) {
+    var prov = ((l.provider && l.provider.name) || '') + ' ' + ((l.owner && l.owner.name) || '');
+    return GOV_NAME.test(l.name || '') || GOV_PROVIDER.test(prov);
+  }
+
+  // Government data often reaches OpenAQ a few hours late. Use the 24 hours ending at the
+  // sensor's latest hour, as long as that is recent (within 6 hours).
+  function last24(byHour) {
+    var hours = Object.keys(byHour).sort();
+    if (!hours.length) return [];
+    var end = Date.parse(hours[hours.length - 1] + ':00:00Z');
+    if (Date.now() - end > 7 * 3600 * 1000) return [];
+    return hours.filter(function (h) { return Date.parse(h + ':00:00Z') > end - 24 * 3600 * 1000; });
+  }
 
   function openAqHours(api, H, sensorId, pause) {
-    var from = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    var from = new Date(Date.now() - 32 * 3600 * 1000).toISOString();
     return sleep(pause).then(function () {
-      return getJSON(api + '/sensors/' + sensorId + '/hours?datetime_from=' + encodeURIComponent(from) + '&limit=48', H);
+      return getJSON(api + '/sensors/' + sensorId + '/hours?datetime_from=' + encodeURIComponent(from) + '&limit=60', H);
     }).then(function (j) {
       var byHour = {};
       (j.results || []).forEach(function (r) {
@@ -440,7 +459,7 @@
         var pm = (l.sensors || []).filter(function (s) { return s.parameter && s.parameter.name === 'pm25'; })[0];
         var rh = (l.sensors || []).filter(function (s) { return s.parameter && s.parameter.name === 'relativehumidity'; })[0];
         var last = l.datetimeLast && l.datetimeLast.utc ? Date.parse(l.datetimeLast.utc) : 0;
-        var cls = l.isMonitor ? (REF_INDEPENDENT.test(who) ? 'ref' : null) : (CORRECTABLE.test(who) ? 'sensor' : 'raw');
+        var cls = REF_INDEPENDENT.test(who) ? 'ref' : (l.isMonitor || isGovLocation(l)) ? null : CORRECTABLE.test(who) ? 'sensor' : 'raw';
         if (!pm || !cls || last < cutoff || !l.coordinates) return null;
         return {
           l: l, pmId: pm.id, rhId: rh && cls === 'sensor' ? rh.id : null, cls: cls,
@@ -459,7 +478,7 @@
         return p.then(function () { return openAqHours(api, H, x.pmId, pause); })
           .then(function (pmH) {
             return (x.rhId ? openAqHours(api, H, x.rhId, pause) : Promise.resolve({})).then(function (rhH) {
-              var hours = Object.keys(pmH);
+              var hours = last24(pmH);
               if (hours.length < 16) return; // CPCB rule: a 24h average needs 16+ valid hours
               var vals = hours.map(function (h) {
                 return x.cls === 'sensor' ? A.correctPurpleAir(pmH[h], rhH[h]) : pmH[h];
@@ -512,14 +531,14 @@
       var gov = (j.results || []).map(function (l) {
         var who = ((l.provider && l.provider.name) || '') + ' ' + ((l.owner && l.owner.name) || '') + ' ' + (l.name || '');
         var last = l.datetimeLast && l.datetimeLast.utc ? Date.parse(l.datetimeLast.utc) : 0;
-        if (!l.isMonitor || REF_INDEPENDENT.test(who) || last < cutoff || !l.coordinates) return null;
+        if (REF_INDEPENDENT.test(who) || !(l.isMonitor || isGovLocation(l)) || last < cutoff || !l.coordinates) return null;
         var find = function (n) { return (l.sensors || []).filter(function (s) { return s.parameter && s.parameter.name === n; })[0]; };
         var pm25 = find('pm25'), pm10 = find('pm10');
         if (!pm25 && !pm10) return null;
         return { l: l, pm25: pm25, pm10: pm10,
           dist: A.distanceKm(loc.lat, loc.lon, l.coordinates.latitude, l.coordinates.longitude) };
       }).filter(function (x) { return x && x.dist <= NEAR_KM; })
-        .sort(function (a, b) { return a.dist - b.dist; }).slice(0, 4);
+        .sort(function (a, b) { return a.dist - b.dist; }).slice(0, 8);
       if (!gov.length) return { status: 'empty', detail: [], note: 'No government station within ' + NEAR_KM + ' km on OpenAQ.' };
 
       var out = [];
@@ -529,7 +548,7 @@
           var one = function (sensor, id) {
             if (!sensor) return Promise.resolve();
             return openAqHours(OPENAQ_API, H, sensor.id, pause).then(function (byHour) {
-              var v = Object.keys(byHour).map(function (h) { return byHour[h]; });
+              var v = last24(byHour).map(function (h) { return byHour[h]; });
               if (v.length >= 16) subs[id] = A.subIndex(id, A.mean(v));
             });
           };
