@@ -9,11 +9,12 @@ Shows air quality for Indian cities from non-government sources (the EU's Copern
 - **Two independent models.** Copernicus CAMS (via Open-Meteo) and NASA GEOS-CF (`scripts/geoscf.py` downloads only the hours it needs and stores each city's values in `aqi/data/geoscf-hourly.json`). Their geometric mean is the background; when they disagree, it's treated as less certain.
 - **WAQI's non-government stations count.** WAQI mostly relays government stations (not counted), but US Embassy/Consulate monitors and citizen networks it carries are counted, classified by each station's data credits. A monitor seen in both OpenAQ and WAQI is only counted once.
 - **Model nudged by the ground.** The model PM value is scaled by the distance-weighted ratio of nearby ground measurements to the model. US Embassy reference monitors count most, corrected sensors less, uncorrected ones least. With little ground data the estimate stays near the model and confidence drops. CAMS O₃ and CO are not counted (known overestimate over India).
+- **Models learn from the sensors.** Each run logs both models' raw 24h PM2.5 next to a consensus of nearby independent ground readings (`aqi/data/calib/YYYY-MM.csv`; never government stations). `learnBias()` in `aqi/sources.js` learns each model's typical offset per city from the last 30 days (7-day half-life), shrunk towards none when data is thin; sensor-less cities borrow a smaller regional correction with a wider error. Corrected models are combined by inverse variance, allowing for their correlated errors.
 - Every estimate has a confidence level and a likely range. Code: `fuse()` in `aqi/aqi.js`.
 
 ## How data flows
 
-- `.github/workflows/collect-aqi.yml` runs `scripts/collect-aqi.js` every hour.
+- `.github/workflows/collect-aqi.yml` runs `scripts/collect-aqi.js`. GitHub only starts scheduled runs every 6–9 hours in practice, so each run collects 4 times an hour apart and publishes after each.
 - It writes `aqi/data/latest.json` (what the page shows) and `aqi/data/history/YYYY-MM.csv` (the 7-day chart), plus `aqi/data/purpleair-hourly.json` (each sensor's last 24 corrected hours).
 - GitHub's scheduler often runs it only every 6–9 hours. The page keeps showing saved data (labelled with its age) for up to 8 hours.
 - If that data is more than 8 hours old, or for "Use my location", the page checks live from the browser instead (Open-Meteo, plus CPCB and WAQI if the visitor added their own keys).

@@ -28,6 +28,50 @@ const PA_HIST = path.join(OUT, 'purpleair-hourly.json');
 let nasaHourly = null; // written by scripts/geoscf.py just before this runs
 try { nasaHourly = JSON.parse(fs.readFileSync(path.join(OUT, 'geoscf-hourly.json'), 'utf8')); } catch (e) { /* not available */ }
 
+// Calibration log: each model's raw 24h PM2.5 next to the independent ground consensus, per city
+// and hour. The models' biases are learned from the last 30 days of it (see learnBias in sources.js).
+const CALIB_DIR = path.join(OUT, 'calib');
+const CALIB_COLS = ['time', 'city', 'cams', 'nasa', 'ground', 'ground_n', 'ground_ref'];
+
+function monthsBack(n) {
+  const out = [], d = new Date();
+  for (let i = 0; i < n; i++) { out.push(new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - i, 1)).toISOString().slice(0, 7)); }
+  return out;
+}
+
+function readCalib() {
+  const rows = [];
+  for (const ym of monthsBack(2)) {
+    const file = path.join(CALIB_DIR, ym + '.csv');
+    if (!fs.existsSync(file)) continue;
+    const lines = fs.readFileSync(file, 'utf8').trim().split('\n');
+    const cols = lines.shift().split(',');
+    for (const l of lines) {
+      const v = l.split(','), r = {};
+      cols.forEach((c, i) => { r[c] = c === 'time' || c === 'city' ? v[i] : (v[i] === '' ? null : +v[i]); });
+      r.time = Date.parse(r.time.replace('Z', ':00Z'));
+      rows.push(r);
+    }
+  }
+  return rows;
+}
+
+function writeCalib(hourIso, cities) {
+  fs.mkdirSync(CALIB_DIR, { recursive: true });
+  const file = path.join(CALIB_DIR, hourIso.slice(0, 7) + '.csv');
+  let lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').slice(1) : [];
+  lines = lines.filter((l) => l && !l.startsWith(hourIso + ','));
+  for (const [name, c] of Object.entries(cities)) {
+    const m = (id) => (c.sources[id] && c.sources[id].status === 'ok' && c.sources[id].conc ? c.sources[id].conc.pm25 : null);
+    const g = c.ground;
+    const row = [hourIso, name, m('cams'), m('nasa'), g ? g.pm25 : null, g ? g.n : null, g ? g.ref : null];
+    if (row[2] != null || row[3] != null) lines.push(row.map((v) => (v == null ? '' : v)).join(','));
+  }
+  fs.writeFileSync(file, CALIB_COLS.join(',') + '\n' + lines.join('\n') + '\n');
+}
+
+const modelBias = S.learnBias(readCalib());
+
 // Each PurpleAir sensor's corrected hourly values for the last 24h (to build CPCB-style 24h averages).
 let paHistory = {};
 try { paHistory = JSON.parse(fs.readFileSync(PA_HIST, 'utf8')); } catch (e) { /* first run */ }
@@ -62,8 +106,9 @@ async function collectCity(city) {
       }
     } catch (e) { /* keep the original CPCB error */ }
   }
-  const est = S.independent(Object.entries(sources).map(([id, r]) => Object.assign({ id }, r)));
-  return { sources, independent: est };
+  const list = Object.entries(sources).map(([id, r]) => Object.assign({ id }, r));
+  const est = S.independent(list, modelBias[city.name]);
+  return { sources, independent: est, ground: S.groundConsensus(list) };
 }
 
 function writeHistory(hourIso, cities) {
@@ -105,7 +150,7 @@ function writeHistory(hourIso, cities) {
   }
 
   fs.mkdirSync(OUT, { recursive: true });
-  const snapshot = { generated: started.toISOString(), cities };
+  const snapshot = { generated: started.toISOString(), cities, modelBias };
   fs.writeFileSync(path.join(OUT, 'latest.json'), JSON.stringify(snapshot));
   const cutoff = Date.now() - 25 * 3600 * 1000; // forget sensors that stopped reporting
   for (const id of Object.keys(paHistory)) {
@@ -117,6 +162,10 @@ function writeHistory(hourIso, cities) {
   const hour = new Date(started);
   hour.setUTCMinutes(0, 0, 0);
   writeHistory(hour.toISOString().slice(0, 13) + ':00Z', cities);
+  writeCalib(hour.toISOString().slice(0, 13) + ':00Z', cities);
+  const learned = Object.entries(modelBias).filter(([, b]) => b.cams.from !== 'none')
+    .map(([n, b]) => n + ' cams×' + Math.exp(b.cams.b).toFixed(2) + ' nasa×' + Math.exp(b.nasa.b).toFixed(2) + ' (' + b.cams.from + ')');
+  console.log('Model corrections:', learned.length ? learned.join('; ') : 'none yet (needs ground data)');
 
   const anyOk = Object.values(cities).some((c) => Object.values(c.sources).some((s) => s.status === 'ok'));
   if (!anyOk) { console.error('No source returned data.'); process.exit(1); }

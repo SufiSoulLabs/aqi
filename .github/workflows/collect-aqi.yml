@@ -1,9 +1,17 @@
 name: Collect AQI data
 
+# GitHub starts scheduled runs late or skips them when it's busy (in practice every
+# 6-9 hours, not hourly). So each run collects several times, an hour apart, and
+# publishes after every collection. Runs never overlap (concurrency group below).
+
 on:
   schedule:
-    - cron: '17 * * * *'   # hourly, at :17
+    - cron: '17 * * * *'   # hourly, at :17 (best effort on GitHub's side)
   workflow_dispatch:        # "Run workflow" button for a manual run
+    inputs:
+      collections:
+        description: 'How many hourly collections this run should do'
+        default: '4'
 
 permissions:
   contents: write
@@ -15,7 +23,9 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 240
+    env:
+      COLLECTIONS: ${{ github.event.inputs.collections || '4' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -27,25 +37,33 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: NASA model (GEOS-CF)
-        run: |
-          pip install -q netCDF4 numpy
-          python scripts/geoscf.py
+      - name: Install NASA model tools
+        run: pip install -q netCDF4 numpy
 
-      - name: Collect
+      - name: Collect every hour, publish each time
         env:
           DATA_GOV_IN_KEY: ${{ secrets.DATA_GOV_IN_KEY }}
           WAQI_TOKEN: ${{ secrets.WAQI_TOKEN }}
           OPENAQ_KEY: ${{ secrets.OPENAQ_KEY }}
           PURPLEAIR_KEY: ${{ secrets.PURPLEAIR_KEY }}
-        run: node scripts/collect-aqi.js
-
-      - name: Commit data
         run: |
           git config user.name "aqi-collector[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add aqi/data
-          if git diff --cached --quiet; then echo "No changes"; exit 0; fi
-          git commit -m "AQI data $(date -u +%Y-%m-%dT%H:00Z)"
-          for i in 1 2 3; do git pull --rebase -q && git push -q && exit 0; sleep $((i*5)); done
-          exit 1
+          for n in $(seq 1 "$COLLECTIONS"); do
+            echo "::group::Collection $n of $COLLECTIONS ($(date -u +%H:%M) UTC)"
+            git pull --rebase -q || true
+            python scripts/geoscf.py
+            node scripts/collect-aqi.js || echo "Collector reported no data this time"
+            git add aqi/data
+            if git diff --cached --quiet; then
+              echo "No changes"
+            else
+              git commit -q -m "AQI data $(date -u +%Y-%m-%dT%H:00Z)"
+              for i in 1 2 3; do git pull --rebase -q && git push -q && break; sleep $((i*5)); done
+            fi
+            echo "::endgroup::"
+            [ "$n" -lt "$COLLECTIONS" ] || break
+            now=$(date +%s); next=$(( (now / 3600 + 1) * 3600 + 17 * 60 ))
+            echo "Next collection at $(date -u -d @$next +%H:%M) UTC"
+            sleep $(( next - now ))
+          done

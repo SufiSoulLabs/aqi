@@ -59,12 +59,18 @@
     severe: ['Affects healthy people and seriously affects people with existing diseases.', 'Avoid going outside. Wear an N95 if you must, and run an air purifier if you have one.']
   };
 
-  function independentAqi(sources) {
-    return S.independent(Object.keys(sources).map(function (id) { return Object.assign({ id: id }, sources[id]); }));
+  // Each model's learned bias for this city (from the hourly collector), if any.
+  function biasFor(name) { return snapshot && snapshot.modelBias ? snapshot.modelBias[name] : null; }
+
+  function estimate(loc, results) { return S.independent(results, biasFor(loc.name)); }
+
+  function independentAqi(sources, name) {
+    return S.independent(Object.keys(sources).map(function (id) { return Object.assign({ id: id }, sources[id]); }), biasFor(name));
   }
 
   function howText(est) {
-    var models = est.models > 1 ? 'Two satellite models' : 'Satellite model';
+    var models = (est.models > 1 ? 'Two satellite models' : 'Satellite model') +
+      (est.corrections && est.corrections.length ? ' (bias-corrected)' : '');
     if (est.mode === 'model') return models + ' only: no usable ground sensors nearby';
     var n = est.nObs + ' ground sensor' + (est.nObs > 1 ? 's' : '');
     if (est.mode === 'sensors') return 'From ' + n + ' (PM2.5 only)';
@@ -99,7 +105,7 @@
     var ok = results.filter(function (r) { return r.status === 'ok'; });
     var pending = results.some(function (r) { return r.status === 'loading'; });
     var off = results.filter(function (r) { return r.src.official && r.status === 'ok'; })[0];
-    var est = S.independent(results);
+    var est = estimate(loc, results);
     var indAqi = est ? est.aqi : null;
 
     // Headline = the independent (non-government) estimate. Government figure sits beside it.
@@ -110,7 +116,10 @@
         '<span class="big-cat">' + c.name + '<small>' + esc(howText(est)) + '</small></span></div>' +
         '<p class="conf">Confidence: <strong class="conf-' + est.confidence.toLowerCase() + '">' + est.confidence + '</strong>' +
         (est.range[0] != null && est.range[1] !== est.range[0] ? ' · likely AQI ' + est.range[0] + '–' + est.range[1] : '') +
-        ' · PM2.5 ' + Math.round(est.conc.pm25) + ' µg/m³ (24h)</p>';
+        ' · PM2.5 ' + Math.round(est.conc.pm25) + ' µg/m³ (24h)</p>' +
+        (est.corrections && est.corrections.length ? '<p class="conf small">Model corrections learned from independent sensors' +
+          (est.corrections[0].from === 'region' ? ' in nearby cities' : '') + ': ' +
+          est.corrections.map(function (c) { return (c.id === 'cams' ? 'EU' : 'NASA') + ' ×' + c.factor.toFixed(2); }).join(', ') + '</p>' : '');
       if (est.offScale) html += '<p class="conf">Off the top of the scale: CPCB caps the index at 500, but PM2.5 is ' +
         Math.round(est.conc.pm25) + ' µg/m³, ' + (est.conc.pm25 / 250).toFixed(1) + '× the Severe threshold.</p>';
     } else {
@@ -211,7 +220,7 @@
     renderVerdict(loc, results);
     renderScale(results);
     renderSources(results, mode);
-    var est = S.independent(results);
+    var est = estimate(loc, results);
     renderTable(est ? [{ src: { short: 'Estimate', id: 'independent' }, status: 'ok', subs: est.subs }].concat(results) : results);
   }
 
@@ -397,7 +406,7 @@
     var rows = CITIES.map(function (city) {
       var c = snapshot.cities[city.name];
       if (!c) return null;
-      var ind = independentAqi(c.sources), g = c.sources.cpcb;
+      var ind = independentAqi(c.sources, city.name), g = c.sources.cpcb;
       var gov = g && g.status === 'ok' ? g.aqi : null;
       return { name: city.name, ind: ind && ind.aqi, low: ind && ind.confidence === 'Low', gov: gov };
     }).filter(function (r) { return r && (r.ind != null || r.gov != null); });
