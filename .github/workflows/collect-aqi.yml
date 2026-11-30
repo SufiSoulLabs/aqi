@@ -54,7 +54,7 @@ jobs:
             git pull --rebase -q || true
             python scripts/geoscf.py
             node scripts/collect-aqi.js || echo "Collector reported no data this time"
-            git add aqi/data
+            git add data
             if git diff --cached --quiet; then
               echo "No changes"
             else

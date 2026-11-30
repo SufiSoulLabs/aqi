@@ -4,7 +4,7 @@ NASA GEOS-CF (v2) surface air quality for Clear Air Check's cities.
 
 NASA publishes the model as hourly global netCDF files (~6.5 MB each), which a
 browser can't read. This step (run by .github/workflows/collect-aqi.yml before
-the Node collector) keeps aqi/data/geoscf-hourly.json: for each of the last ~30
+the Node collector) keeps data/geoscf-hourly.json: for each of the last ~30
 hours, each city's concentrations at the nearest 0.25-degree grid cell. Each run
 downloads only the hours it doesn't have yet, from the most recent forecast that
 covers them. scripts/collect-aqi.js then averages them the CPCB way.
@@ -19,7 +19,7 @@ import netCDF4
 import numpy as np
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
-OUT = os.path.join(ROOT, 'aqi', 'data', 'geoscf-hourly.json')
+OUT = os.path.join(ROOT, 'data', 'geoscf-hourly.json')
 BASE = 'https://portal.nccs.nasa.gov/datashare/gmao/geos-cf/v2/fcst/'
 KEEP_HOURS = 30
 MW = {'NO2': 46.01, 'SO2': 64.04, 'O3': 48.0, 'CO': 28.01}
@@ -27,8 +27,8 @@ NAME = re.compile(r'GEOS\.cf\.fcst\.aqc_tavg_1hr_glo_L1440x721_slv\.(\d{8})_(\d{
 
 
 def cities():
-    # Single source of truth: the city list in aqi/sources.js.
-    src = open(os.path.join(ROOT, 'aqi', 'sources.js'), encoding='utf8').read()
+    # Single source of truth: the city list in sources.js.
+    src = open(os.path.join(ROOT, 'sources.js'), encoding='utf8').read()
     return [(n, float(a), float(o)) for n, a, o in
             re.findall(r"\{ name: '([^']+)', lat: ([\d.]+), lon: ([\d.]+) \}", src)]
 

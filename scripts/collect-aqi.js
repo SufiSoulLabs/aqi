@@ -2,16 +2,16 @@
 /*
  * Hourly collector for Clear Air Check (run by .github/workflows/collect-aqi.yml).
  * Fetches every source for every city server-side, then writes:
- *   aqi/data/latest.json             full snapshot the page loads instantly
- *   aqi/data/history/YYYY-MM.csv     one row per city per hour (for the history chart)
- *   aqi/data/purpleair-hourly.json   each PurpleAir sensor's corrected hourly PM2.5, last 24h
+ *   data/latest.json             full snapshot the page loads instantly
+ *   data/history/YYYY-MM.csv     one row per city per hour (for the history chart)
+ *   data/purpleair-hourly.json   each PurpleAir sensor's corrected hourly PM2.5, last 24h
  * Keys come from env: DATA_GOV_IN_KEY, WAQI_TOKEN, OPENAQ_KEY, PURPLEAIR_KEY (all optional).
  */
 'use strict';
 const fs = require('fs');
 const path = require('path');
 
-const AQI_DIR = path.join(__dirname, '..', 'aqi');
+const AQI_DIR = path.join(__dirname, '..');
 require(path.join(AQI_DIR, 'aqi.js'));
 require(path.join(AQI_DIR, 'sources.js'));
 const S = globalThis.AQSources;
