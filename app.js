@@ -3,7 +3,10 @@
   'use strict';
   var A = window.AQI, S = window.AQSources;
   var SOURCES = S.SOURCES, CITIES = S.CITIES;
-  var STALE_HOURS = 3;     // older collected data than this triggers a live check
+  // GitHub runs the "hourly" collector only every few hours in practice. Saved data with
+  // ground sensors beats a live check, which in the browser can only use the satellite model.
+  var STALE_HOURS = 8;     // older collected data than this triggers a live check
+  var AGING_HOURS = 2;     // beyond this, say clearly that the data is a few hours old
   var HISTORY_DAYS = 7;
 
   // ---------- helpers ----------
@@ -377,8 +380,12 @@
       return r;
     });
     renderAll(loc, results, 'snapshot');
-    setStatus('<span class="live-dot"></span>Collected hourly · updated ' + ago(new Date(snapshot.generated)) +
-      ' · <button class="link" id="liveBtn" type="button">Check live now</button>');
+    var aging = snapshotAge() > AGING_HOURS;
+    setStatus('<span class="live-dot' + (aging ? ' aging' : '') + '"></span>' +
+      (aging ? '<strong>Saved data from ' + ago(new Date(snapshot.generated)) + '</strong> (includes ground sensors)' :
+        'Collected hourly · updated ' + ago(new Date(snapshot.generated))) +
+      ' · <button class="link" id="liveBtn" type="button">Check live now</button>' +
+      (aging ? ' <span class="small">(satellite model only)</span>' : ''));
   }
 
   // Every city at once from the hourly data, worst air first.
