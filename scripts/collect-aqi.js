@@ -25,6 +25,8 @@ const KEYS = {
 const OUT = path.join(AQI_DIR, 'data');
 const COLS = ['independent', ...S.SOURCES.map((s) => s.id)];
 const PA_HIST = path.join(OUT, 'purpleair-hourly.json');
+let nasaHourly = null; // written by scripts/geoscf.py just before this runs
+try { nasaHourly = JSON.parse(fs.readFileSync(path.join(OUT, 'geoscf-hourly.json'), 'utf8')); } catch (e) { /* not available */ }
 
 // Each PurpleAir sensor's corrected hourly values for the last 24h (to build CPCB-style 24h averages).
 let paHistory = {};
@@ -36,7 +38,7 @@ async function collectCity(city) {
     const key = src.keyName ? KEYS[src.keyName] : null;
     if (src.keyName && !key) { sources[src.id] = { status: 'nokey' }; continue; }
     try {
-      const r = await S.fetchers[src.id](city, key, { pause: 1100, paHistory });
+      const r = await S.fetchers[src.id](city, key, { pause: 1100, paHistory, maxFeeds: 15, nasaHourly });
       sources[src.id] = {
         status: r.status, aqi: r.aqi ?? null, dominant: r.dominant ?? null, subs: r.subs || {},
         summary: r.summary || null, detail: r.detail || [], note: r.note || null,

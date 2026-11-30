@@ -6,7 +6,9 @@ Shows air quality for Indian cities from non-government sources (the EU's Copern
 
 - **Sensors are corrected first.** PurpleAir and AirGradient readings get the US EPA humidity correction (the 5-piece version valid at high levels), after a channel A/B agreement check. Stuck sensors and outliers (too high or too low) are dropped.
 - **CPCB-style averaging.** 24h averages (8h for O₃/CO) with at least 16 hours of data.
-- **Model nudged by the ground.** The CAMS PM value is scaled by the distance-weighted ratio of nearby ground measurements to the model. US Embassy reference monitors count most, corrected sensors less, uncorrected ones least. With little ground data the estimate stays near the model and confidence drops. CAMS O₃ and CO are not counted (known overestimate over India).
+- **Two independent models.** Copernicus CAMS (via Open-Meteo) and NASA GEOS-CF (`scripts/geoscf.py` downloads only the hours it needs and stores each city's values in `aqi/data/geoscf-hourly.json`). Their geometric mean is the background; when they disagree, it's treated as less certain.
+- **WAQI's non-government stations count.** WAQI mostly relays government stations (not counted), but US Embassy/Consulate monitors and citizen networks it carries are counted, classified by each station's data credits. A monitor seen in both OpenAQ and WAQI is only counted once.
+- **Model nudged by the ground.** The model PM value is scaled by the distance-weighted ratio of nearby ground measurements to the model. US Embassy reference monitors count most, corrected sensors less, uncorrected ones least. With little ground data the estimate stays near the model and confidence drops. CAMS O₃ and CO are not counted (known overestimate over India).
 - Every estimate has a confidence level and a likely range. Code: `fuse()` in `aqi/aqi.js`.
 
 ## How data flows

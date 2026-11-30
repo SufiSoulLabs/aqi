@@ -233,7 +233,8 @@
     var L = sw ? swl / sw : 0;
     var sd = sw ? Math.sqrt(ws.reduce(function (a, x) { return a + x.w * (x.l - L) * (x.l - L); }, 0) / sw) : 0;
     var nEff = sw ? sw * sw / ws.reduce(function (a, x) { return a + x.w * x.w; }, 0) : 0;
-    var pModel = 1 / (MODEL_LOG_SD * MODEL_LOG_SD);
+    var modelSd = hasModel && isNum(model.logSd) ? model.logSd : MODEL_LOG_SD; // two models that agree: smaller
+    var pModel = 1 / (modelSd * modelSd);
     var s = hasModel ? ev / (ev + pModel) : 1;      // precision-weighted: thin evidence stays near the model
     var factor = Math.exp(s * L);
 
@@ -251,7 +252,7 @@
     // Uncertainty (log scale): what's left of the model's error + scatter between observations.
     // The last term grows when the model and the sensors disagree with each other (e.g. one
     // sensor reading 4x the model): then we can't be sure which is right.
-    var u = Math.sqrt(Math.pow((hasModel ? 1 - s : 0) * MODEL_LOG_SD, 2) +
+    var u = Math.sqrt(Math.pow((hasModel ? 1 - s : 0) * modelSd, 2) +
       (obs.length ? sd * sd / Math.max(nEff, 1) + OBS_LOG_FLOOR * OBS_LOG_FLOOR : 0) +
       (hasModel && obs.length ? s * (1 - s) * L * L : 0));
     var rangeAqi = function (mult) {
@@ -264,6 +265,7 @@
       range: [rangeAqi(Math.exp(-u)), rangeAqi(Math.exp(u))],
       confidence: u < 0.25 ? 'High' : u < 0.45 ? 'Medium' : 'Low',
       mode: !obs.length ? 'model' : hasModel ? 'fused' : 'sensors',
+      models: hasModel ? (model.n || 1) : 0,
       nObs: obs.length, dropped: dropped, factor: hasModel ? factor : null,
       // CPCB needs 3+ pollutants incl. PM for a full AQI; sensors alone only give PM2.5.
       partial: Object.keys(subs).length < 3,

@@ -69,9 +69,9 @@
       <h2>How this works</h2>
       <ol>
         <li><strong>One scale.</strong> Many apps show the US AQI, which runs much higher than India's for the same air. Wherever we have raw concentrations, we recompute the <em>Indian National AQI</em> (CPCB breakpoints) ourselves.</li>
-        <li><strong>Independent first.</strong> The headline number comes only from sources the government doesn't control: the EU's Copernicus satellite model, citizen-owned sensors (PurpleAir, AirGradient and others via OpenAQ) and non-government reference monitors such as US Embassy stations. The government (CPCB) figure is shown beside it for comparison. WAQI is shown but not counted, because it mostly republishes government stations.</li>
+        <li><strong>Independent first.</strong> The headline number comes only from sources the government doesn't control: two independent satellite models (the EU's Copernicus CAMS and NASA's GEOS-CF), citizen-owned sensors (PurpleAir, AirGradient and others via OpenAQ) and non-government reference monitors such as US Embassy stations. The government (CPCB) figure is shown beside it for comparison. WAQI mostly republishes government stations, so only its non-government stations (US Embassy/Consulates and citizen sensors) are counted.</li>
         <li><strong>Sensors are corrected first.</strong> Cheap optical sensors read too high in humid air. We check each sensor's two lasers agree, then apply the US EPA correction (the version that holds at Indian winter levels) using the sensor's own humidity. Sensors stuck on one value, or far out of line with their neighbours (too high <em>or</em> too low), are dropped.</li>
-        <li><strong>The model is nudged by the ground.</strong> The satellite model can be 2–3× off over India in either direction, so it's never used on its own if there are sensors nearby. We scale it by how much nearby sensors disagree with it, trusting closer sensors and reference monitors more (the approach the US EPA uses to combine sensors with models). With few sensors, the result stays closer to the model and the confidence drops.</li>
+        <li><strong>The models are nudged by the ground.</strong> Each satellite model can be 2–3× off over India in either direction. We average the two (where they agree, we're more confident), and never use them on their own if there are sensors nearby. We scale it by how much nearby sensors disagree with it, trusting closer sensors and reference monitors more (the approach the US EPA uses to combine sensors with models). With few sensors, the result stays closer to the model and the confidence drops.</li>
         <li><strong>Averaged like CPCB.</strong> 24-hour averages for PM, NO₂ and SO₂, 8-hour for O₃ and CO, and at least 16 hours of data for a 24-hour value. The model's O₃ and CO aren't counted, because it overestimates both over India and they could wrongly set the AQI.</li>
         <li><strong>Honest about uncertainty.</strong> Every estimate comes with a confidence level and a likely range. Very high pollution isn't hidden: when PM2.5 is beyond the top of the scale we say so, rather than stopping at 500 or dropping readings.</li>
         <li><strong>Side by side, never blended.</strong> Every source keeps its own number, timestamp and distance so you can judge it.</li>
@@ -89,7 +89,7 @@
   </main>
 
   <footer class="wrap foot">
-    <p>Data: Copernicus CAMS via Open-Meteo · OpenAQ · PurpleAir · World Air Quality Index Project · CPCB via data.gov.in. Not a medical or official advisory.</p>
+    <p>Data: Copernicus CAMS via Open-Meteo · NASA GMAO GEOS-CF · OpenAQ · PurpleAir · World Air Quality Index Project · CPCB via data.gov.in. Not a medical or official advisory.</p>
     <p><a href="../">← Back to portfolio</a></p>
   </footer>
 
