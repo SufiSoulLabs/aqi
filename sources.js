@@ -22,6 +22,12 @@
     { name: 'Patna', lat: 25.5941, lon: 85.1376 }
   ];
 
+  // Broad regions for sharing a learned model correction with cities that have no sensors.
+  var REGION = {
+    Delhi: 'north', Jaipur: 'north', Lucknow: 'north', Kanpur: 'north', Patna: 'north', Kolkata: 'north',
+    Mumbai: 'peninsula', Pune: 'peninsula', Ahmedabad: 'peninsula', Bengaluru: 'peninsula', Chennai: 'peninsula', Hyderabad: 'peninsula'
+  };
+
   var NEAR_KM = 25;      // "nearby" radius for stations and sensors
   var FALLBACK_KM = 75;  // widen if nothing is nearby
 
@@ -270,19 +276,100 @@
     });
   }
 
-  // Combine the two models (geometric mean). If they disagree, the background is less certain.
-  function combineModels(list) {
-    list = list.filter(function (m) { return m && m.pm25 > 0; });
+  // ---------- learning each model's bias from independent ground data ----------
+  // Every collector run logs each model's raw 24h PM2.5 next to a consensus of nearby
+  // independent ground readings (citizen sensors, US Embassy monitors - never government data).
+  // From the last 30 days we learn, per model and city, the typical log ratio ground/model.
+  // Cities without sensors borrow their region's correction, shrunk towards none and with
+  // a wider error. Little data = little correction. See learnBias().
+
+  var DEFAULT_MODEL_SD = 0.8;  // one uncorrected model over India: often off by 2x
+  var MODEL_ERR_CORR = 0.75;   // CAMS and GEOS-CF errors move together (seen in early data)
+  var BIAS_HALF_LIFE_DAYS = 7;
+  var HOURS_PER_SAMPLE = 12;   // consecutive 24h averages overlap; ~2 independent samples a day
+  var SHRINK = 3;              // in independent samples: below this, trust the prior more than the data
+  var TRANSFER_SD = 0.3;       // extra error when borrowing a correction from other cities
+
+  function wstats(pairs) {   // pairs: [{l, w}] -> weighted mean, sd, effective sample count
+    var sw = 0, sl = 0;
+    pairs.forEach(function (p) { sw += p.w; sl += p.w * p.l; });
+    if (!sw) return null;
+    var m = sl / sw;
+    var v = pairs.reduce(function (a, p) { return a + p.w * (p.l - m) * (p.l - m); }, 0) / sw;
+    return { b: m, sd: Math.sqrt(v), n: sw / HOURS_PER_SAMPLE };
+  }
+
+  /** rows: [{ time: ms, city, cams, nasa, ground }] (raw model PM2.5, ground consensus PM2.5). */
+  function learnBias(rows, now) {
+    now = now || Date.now();
+    var out = {};
+    ['cams', 'nasa'].forEach(function (m) {
+      var byCity = {}, byRegion = {};
+      rows.forEach(function (r) {
+        if (!(r[m] > 0 && r.ground > 0) || r.time > now || now - r.time > 30 * 86400000) return;
+        var p = { l: Math.max(-1.6, Math.min(1.6, Math.log(r.ground / r[m]))),
+          w: Math.pow(0.5, (now - r.time) / (BIAS_HALF_LIFE_DAYS * 86400000)) };
+        (byCity[r.city] = byCity[r.city] || []).push(p);
+        var g = REGION[r.city];
+        if (g) (byRegion[g] = byRegion[g] || []).push(p);
+      });
+      var region = {};
+      Object.keys(byRegion).forEach(function (g) {
+        var st = wstats(byRegion[g]);
+        region[g] = { b: st.b * st.n / (st.n + SHRINK), sd: st.sd, n: st.n };
+      });
+      CITIES.forEach(function (c) {
+        var g = region[REGION[c.name]] || { b: 0, sd: DEFAULT_MODEL_SD, n: 0 };
+        var st = byCity[c.name] && wstats(byCity[c.name]);
+        var gSd = g.n ? Math.sqrt(g.sd * g.sd + TRANSFER_SD * TRANSFER_SD) : DEFAULT_MODEL_SD;
+        gSd = (g.n * gSd + SHRINK * DEFAULT_MODEL_SD) / (g.n + SHRINK);
+        var b = g.b, sd = gSd, n = 0, from = g.n ? 'region' : 'none';
+        if (st) {
+          n = st.n;
+          b = (st.n * st.b + SHRINK * g.b) / (st.n + SHRINK);
+          sd = Math.sqrt((st.n * Math.max(st.sd, 0.15) * Math.max(st.sd, 0.15) + SHRINK * gSd * gSd) / (st.n + SHRINK));
+          from = 'city';
+        }
+        out[c.name] = out[c.name] || {};
+        out[c.name][m] = { b: round(Math.max(-1.1, Math.min(1.1, b)), 3), sd: round(sd, 3), n: round(n, 1), from: from };
+      });
+    });
+    return out;
+  }
+
+  // Combine the two models: correct each for its learned bias, then weight by how reliable
+  // each has been (inverse variance). Their errors are correlated, so two models are only
+  // somewhat better than one; if they still disagree, the background is less certain.
+  function combineModels(list, bias) {
+    list = list.filter(function (m) { return m.conc && m.conc.pm25 > 0; });
     if (!list.length) return null;
-    if (list.length === 1) return list[0];
+    var parts = list.map(function (m) {
+      var bb = bias && bias[m.id];
+      var f = bb ? Math.exp(bb.b) : 1;
+      var c = {};
+      ['pm25', 'pm10', 'no2', 'so2'].forEach(function (k) {
+        if (m.conc[k] > 0) c[k] = (k === 'pm25' || k === 'pm10') ? m.conc[k] * f : m.conc[k];
+      });
+      return { id: m.id, c: c, f: f, sd: bb ? bb.sd : DEFAULT_MODEL_SD, learned: !!(bb && bb.from !== 'none' && Math.abs(bb.b) >= 0.03) };
+    });
+    var iv = parts.map(function (p) { return 1 / (p.sd * p.sd); });
+    var siv = iv.reduce(function (a, b) { return a + b; }, 0);
+    var w = iv.map(function (v) { return v / siv; });
     var out = {};
     ['pm25', 'pm10', 'no2', 'so2'].forEach(function (k) {
-      var v = list.map(function (m) { return m[k]; }).filter(function (x) { return x > 0; });
-      if (v.length) out[k] = Math.exp(A.mean(v.map(Math.log)));
+      var sw = 0, sl = 0;
+      parts.forEach(function (p, i) { if (p.c[k] > 0) { sw += w[i]; sl += w[i] * Math.log(p.c[k]); } });
+      if (sw) out[k] = Math.exp(sl / sw);
     });
-    var half = Math.abs(Math.log(list[0].pm25 / list[1].pm25)) / 2;
-    out.logSd = Math.sqrt(0.6 * 0.6 + half * half); // 0.8 for one model; two that agree: 0.6
-    out.n = list.length;
+    var v = 0;
+    parts.forEach(function (p, i) {
+      parts.forEach(function (q, j) { v += w[i] * w[j] * p.sd * q.sd * (i === j ? 1 : MODEL_ERR_CORR); });
+    });
+    var half = parts.length > 1 ? Math.abs(Math.log(parts[0].c.pm25 / parts[1].c.pm25)) / 2 : 0;
+    out.logSd = Math.sqrt(v + half * half);
+    out.n = parts.length;
+    out.corrections = parts.filter(function (p) { return p.learned; })
+      .map(function (p) { return { id: p.id, factor: round(p.f, 2), from: bias[p.id].from }; });
     return out;
   }
 
@@ -649,12 +736,18 @@
   }
 
   /** The independent estimate from a set of source results (shared by page and collector). */
-  function independent(results) {
+  var OBS_WEIGHT = { ref: 1, sensor: 0.4, raw: 0.25 };
+
+  function sourcesById(results) {
     var by = {};
     results.forEach(function (r) { if (r && r.status === 'ok') by[r.id || (r.src && r.src.id)] = r; });
-    var model = combineModels([by.cams && by.cams.conc, by.nasa && by.nasa.conc]);
+    return by;
+  }
+
+  // Independent ground observations from all sources, best data first (24h corrected),
+  // so a monitor seen in two sources keeps its better copy.
+  function collectObs(by) {
     var obs = [];
-    // Best data first (24h corrected), so a monitor seen twice keeps its better copy.
     ['purpleair', 'openaq', 'waqi'].forEach(function (id) {
       ((by[id] && by[id].obs) || []).forEach(function (o) {
         var dup = o.lat != null && obs.some(function (p) {
@@ -663,13 +756,41 @@
         if (!dup) obs.push(o);
       });
     });
-    return A.fuse(model, obs);
+    return obs;
+  }
+
+  /**
+   * What independent ground readings near the city centre say, ignoring the models. Used to
+   * learn the models' bias. Needs one reference monitor or two corrected sensors within 15 km.
+   */
+  function groundConsensus(results) {
+    var obs = collectObs(sourcesById(results)).filter(function (o) { return o.pm25 > 0 && o.dist <= 15; });
+    var keep = A.robustKeep(obs.map(function (o) { return o.pm25; }));
+    obs = obs.filter(function (o, i) { return keep[i]; });
+    var ev = 0, sw = 0, sl = 0, ref = null;
+    obs.forEach(function (o) {
+      var cw = OBS_WEIGHT[o.cls] || OBS_WEIGHT.raw, w = cw / (o.dist * o.dist + 9);
+      ev += cw; sw += w; sl += w * Math.log(o.pm25);
+      if (o.cls === 'ref' && (!ref || o.dist < ref.dist)) ref = o;
+    });
+    if (ev < 0.8) return null;
+    return { pm25: round(Math.exp(sl / sw), 1), n: obs.length, ref: ref ? ref.pm25 : null };
+  }
+
+  /** The independent estimate from a set of source results (shared by page and collector). */
+  function independent(results, bias) {
+    var by = sourcesById(results);
+    var model = combineModels([{ id: 'cams', conc: by.cams && by.cams.conc }, { id: 'nasa', conc: by.nasa && by.nasa.conc }], bias);
+    var est = A.fuse(model, collectObs(by));
+    if (est && model) est.corrections = model.corrections;
+    return est;
   }
 
   root.AQSources = {
     CITIES: CITIES, SOURCES: SOURCES, NEAR_KM: NEAR_KM,
     fetchers: { cpcb: fetchCpcb, cams: fetchCams, nasa: fetchNasa, waqi: fetchWaqi, openaq: fetchOpenAq, purpleair: fetchPurpleAir },
     independent: independent, cpcbViaOpenAq: fetchCpcbViaOpenAq,
+    groundConsensus: groundConsensus, learnBias: learnBias, REGION: REGION,
     clearCache: function () { cpcbCache = null; oaqLocCache = {}; }
   };
 })(typeof window !== 'undefined' ? window : globalThis);
