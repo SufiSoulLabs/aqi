@@ -286,17 +286,28 @@
   var DEFAULT_MODEL_SD = 0.8;  // one uncorrected model over India: often off by 2x
   var MODEL_ERR_CORR = 0.75;   // CAMS and GEOS-CF errors move together (seen in early data)
   var BIAS_HALF_LIFE_DAYS = 7;
-  var HOURS_PER_SAMPLE = 12;   // consecutive 24h averages overlap; ~2 independent samples a day
-  var SHRINK = 3;              // in independent samples: below this, trust the prior more than the data
+  var HOURS_PER_SAMPLE = 24;   // consecutive 24h averages overlap fully: ~1 independent sample a day
+  var DAILY_SD_FLOOR = 0.35;   // day-to-day scatter of ground/model is at least this (weather, plumes)
+  var PRIOR_SD = 0.4;          // before any data, a model's bias could be anywhere around x0.67-x1.5
+  var CITY_IN_REGION_SD = 0.25;// how much a city's bias can differ from its region's
   var TRANSFER_SD = 0.3;       // extra error when borrowing a correction from other cities
 
-  function wstats(pairs) {   // pairs: [{l, w}] -> weighted mean, sd, effective sample count
+  function wstats(pairs) {   // pairs: [{l, w}] -> weighted mean, scatter, effective independent samples
     var sw = 0, sl = 0;
     pairs.forEach(function (p) { sw += p.w; sl += p.w * p.l; });
     if (!sw) return null;
     var m = sl / sw;
     var v = pairs.reduce(function (a, p) { return a + p.w * (p.l - m) * (p.l - m); }, 0) / sw;
-    return { b: m, sd: Math.sqrt(v), n: sw / HOURS_PER_SAMPLE };
+    var n = sw / HOURS_PER_SAMPLE, sd = Math.max(Math.sqrt(v), DAILY_SD_FLOOR);
+    return { b: m, sd: sd, n: n, se2: sd * sd / n };
+  }
+
+  // Combine a prior (mean, variance) with data (mean, squared standard error): the usual
+  // precision-weighted (Bayesian) update. Consistent data quickly outweighs the prior;
+  // brief or noisy data barely moves it.
+  function update(priorMean, priorVar, st) {
+    var w = priorVar / (priorVar + st.se2);
+    return { b: priorMean + w * (st.b - priorMean), postVar: 1 / (1 / priorVar + 1 / st.se2), w: w };
   }
 
   /** rows: [{ time: ms, city, cams, nasa, ground }] (raw model PM2.5, ground consensus PM2.5). */
@@ -313,22 +324,31 @@
         var g = REGION[r.city];
         if (g) (byRegion[g] = byRegion[g] || []).push(p);
       });
-      var region = {};
-      Object.keys(byRegion).forEach(function (g) {
-        var st = wstats(byRegion[g]);
-        region[g] = { b: st.b * st.n / (st.n + SHRINK), sd: st.sd, n: st.n };
-      });
+      // A city's regional fallback comes from the OTHER cities in its region, so its own data
+      // isn't counted twice (once as its own evidence, once inside the regional average).
+      function regionFor(city) {
+        var own = byCity[city] || [];
+        var pairs = (byRegion[REGION[city]] || []).filter(function (p) { return own.indexOf(p) < 0; });
+        var st = pairs.length && wstats(pairs);
+        if (!st) return null;
+        var u = update(0, PRIOR_SD * PRIOR_SD, st);
+        // Error when a city uses this: how sure we are of the regional bias, its scatter, plus transfer.
+        var sdUsed = Math.sqrt(u.w * (st.sd * st.sd + TRANSFER_SD * TRANSFER_SD + u.postVar) +
+          (1 - u.w) * DEFAULT_MODEL_SD * DEFAULT_MODEL_SD);
+        return { b: u.b, postVar: u.postVar, sd: sdUsed, n: st.n };
+      }
       CITIES.forEach(function (c) {
-        var g = region[REGION[c.name]] || { b: 0, sd: DEFAULT_MODEL_SD, n: 0 };
+        var g = regionFor(c.name);
         var st = byCity[c.name] && wstats(byCity[c.name]);
-        var gSd = g.n ? Math.sqrt(g.sd * g.sd + TRANSFER_SD * TRANSFER_SD) : DEFAULT_MODEL_SD;
-        gSd = (g.n * gSd + SHRINK * DEFAULT_MODEL_SD) / (g.n + SHRINK);
-        var b = g.b, sd = gSd, n = 0, from = g.n ? 'region' : 'none';
+        var b = 0, sd = DEFAULT_MODEL_SD, n = 0, from = 'none';
+        if (g) { b = g.b; sd = g.sd; from = 'region'; }
         if (st) {
-          n = st.n;
-          b = (st.n * st.b + SHRINK * g.b) / (st.n + SHRINK);
-          sd = Math.sqrt((st.n * Math.max(st.sd, 0.15) * Math.max(st.sd, 0.15) + SHRINK * gSd * gSd) / (st.n + SHRINK));
-          from = 'city';
+          var priorMean = g ? g.b : 0;
+          var priorVar = g ? g.postVar + CITY_IN_REGION_SD * CITY_IN_REGION_SD : PRIOR_SD * PRIOR_SD;
+          var u = update(priorMean, priorVar, st);
+          var priorSd = g ? g.sd : DEFAULT_MODEL_SD;
+          b = u.b; n = st.n; from = 'city';
+          sd = Math.sqrt(u.w * (st.sd * st.sd + u.postVar) + (1 - u.w) * priorSd * priorSd);
         }
         out[c.name] = out[c.name] || {};
         out[c.name][m] = { b: round(Math.max(-1.1, Math.min(1.1, b)), 3), sd: round(sd, 3), n: round(n, 1), from: from };
