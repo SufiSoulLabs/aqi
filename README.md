@@ -43,3 +43,11 @@ Any missing key just leaves that source out. Open-Meteo needs no key.
 DATA_GOV_IN_KEY=... WAQI_TOKEN=... OPENAQ_KEY=... PURPLEAIR_KEY=... node scripts/collect-aqi.js
 python3 -m http.server   # then open http://localhost:8000/
 ```
+
+## Tests
+
+```sh
+node --test tests/*.test.js
+```
+
+No installs needed (Node 18+). The tests use fake versions of every API, so they need no keys or network. They cover the AQI maths, the PurpleAir correction, outlier checks, the model + sensor blend, bias learning, and how each source sorts government from independent stations. They run automatically on every pull request (`.github/workflows/test.yml`).

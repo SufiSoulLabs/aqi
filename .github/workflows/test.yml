@@ -1,0 +1,31 @@
+name: Tests
+
+# Runs the test suite on every pull request and on every push of code (not the
+# collector's hourly data commits). A red cross on a pull request means don't merge.
+
+on:
+  pull_request:
+  push:
+    paths-ignore:
+      - 'data/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Unit tests
+        run: node --test tests/*.test.js
+
+      - name: Python scripts compile
+        run: python3 -m py_compile scripts/geoscf.py
