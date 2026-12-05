@@ -8,6 +8,9 @@
   var STALE_HOURS = 8;     // older collected data than this triggers a live check
   var AGING_HOURS = 2;     // beyond this, say clearly that the data is a few hours old
   var HISTORY_DAYS = 7;
+  // Government figures saved before this time came from a bug (government stations mislabelled
+  // on OpenAQ were missed, e.g. Delhi showed 99 from a single station). Don't chart them.
+  var CPCB_VALID_FROM = Date.parse('2026-11-30T11:00:00Z');
 
   // ---------- helpers ----------
   var $ = function (id) { return document.getElementById(id); };
@@ -239,6 +242,7 @@
           return lines.filter(Boolean).map(function (l) {
             var v = l.split(','), row = { time: new Date(v[0].replace('Z', ':00Z')), city: v[1] };
             for (var i = 2; i < cols.length; i++) row[cols[i]] = v[i] === '' || v[i] == null ? null : +v[i];
+            if (row.time.getTime() < CPCB_VALID_FROM) row.cpcb = null;
             return row;
           });
         });
@@ -311,16 +315,27 @@
       svg += '<text class="axis-t" x="' + x(day.getTime()) + '" y="' + (H - 6) + '" text-anchor="middle">' +
         day.toLocaleDateString(undefined, { weekday: 'short' }) + '</text>';
     }
-    // lines (break where more than 2h of data is missing)
+    // Data arrives in bursts (GitHub runs the collector every few hours), so: solid lines for
+    // consecutive hours, a faint dashed link across gaps of up to a day, and a dot for any
+    // hour with no neighbour, so isolated readings are still visible.
+    var GAP = 2.5 * 3600000, LINK = 24 * 3600000;
     series.forEach(function (s) {
-      var dPath = '', prev = null;
-      rows.forEach(function (r) {
-        if (r[s.id] == null) return;
-        var t = r.time.getTime();
-        dPath += (prev == null || t - prev > 2.5 * 3600000 ? 'M' : 'L') + x(t).toFixed(1) + ' ' + y(r[s.id]).toFixed(1);
-        prev = t;
+      var pts = rows.filter(function (r) { return r[s.id] != null; })
+        .map(function (r) { return { t: r.time.getTime(), v: r[s.id] }; });
+      var cls = 's-' + s.id + (s.official ? ' official' : '') + (s.id === 'independent' || s.official ? '' : ' minor');
+      var solid = '', link = '', dots = '';
+      pts.forEach(function (p, i) {
+        var px = x(p.t).toFixed(1), py = y(p.v).toFixed(1);
+        var prev = pts[i - 1], next = pts[i + 1];
+        var joinPrev = prev && p.t - prev.t <= GAP, joinNext = next && next.t - p.t <= GAP;
+        solid += (joinPrev ? 'L' : 'M') + px + ' ' + py;
+        if (prev && !joinPrev && p.t - prev.t <= LINK) {
+          link += 'M' + x(prev.t).toFixed(1) + ' ' + y(prev.v).toFixed(1) + 'L' + px + ' ' + py;
+        }
+        if (!joinPrev && !joinNext) dots += '<circle class="dot ' + cls + '" cx="' + px + '" cy="' + py + '" r="' + (s.id === 'independent' || s.official ? 3 : 2.2) + '"/>';
       });
-      svg += '<path class="line s-' + s.id + (s.official ? ' official' : '') + '" d="' + dPath + '"/>';
+      if (link) svg += '<path class="line line-gap ' + cls + '" d="' + link + '"/>';
+      svg += '<path class="line ' + cls + '" d="' + solid + '"/>' + dots;
     });
     svg += '<line id="hoverLine" class="hover-line" y1="' + T + '" y2="' + (H - B) + '" x1="-10" x2="-10"/>';
     svg += '<rect id="hoverZone" x="' + L + '" y="' + T + '" width="' + (W - L - R) + '" height="' + (H - T - B) + '" fill="transparent"/>';

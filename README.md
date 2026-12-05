@@ -18,7 +18,7 @@ Static site (plain HTML/JS, no build step) served by GitHub Pages from the repo 
 
 ## How data flows
 
-- `.github/workflows/collect-aqi.yml` runs `scripts/collect-aqi.js`. GitHub only starts scheduled runs every 6–9 hours in practice, so each run collects 4 times an hour apart and publishes after each.
+- `.github/workflows/collect-aqi.yml` runs `scripts/collect-aqi.js`. GitHub only starts scheduled runs every 6–15 hours in practice, so each run collects 5 times an hour apart and publishes after each.
 - It writes `data/latest.json` (what the page shows) and `data/history/YYYY-MM.csv` (the 7-day chart), plus `data/purpleair-hourly.json` (each sensor's last 24 corrected hours).
 - GitHub's scheduler often runs it only every 6–9 hours. The page keeps showing saved data (labelled with its age) for up to 8 hours.
 - If that data is more than 8 hours old, or for "Use my location", the page checks live from the browser instead (Open-Meteo, plus CPCB and WAQI if the visitor added their own keys).

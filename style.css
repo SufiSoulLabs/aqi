@@ -263,3 +263,9 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 .conf-low { text-decoration: underline dotted; }
 
 .live-dot.aging { background: var(--mod); box-shadow: none; }
+
+/* history chart: faint links across collection gaps, dots for isolated hours, minor sources lighter */
+.line.line-gap { stroke-width: 1.2; stroke-dasharray: 3 4; opacity: .45; }
+.line.minor { opacity: .6; }
+.dot { fill: var(--c); stroke: none; }
+.dot.minor { opacity: .6; }
