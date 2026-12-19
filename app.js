@@ -273,9 +273,19 @@
     if (gaps.length < 6) return 'The official vs. independent comparison appears here once CPCB data has been collected for a few hours.';
     var avg = Math.round(A.mean(gaps));
     var higherShare = Math.round(gaps.filter(function (g) { return g > 0; }).length / gaps.length * 100);
-    var dir = avg >= 0 ? '<strong>' + avg + '% higher</strong>' : '<strong>' + Math.abs(avg) + '% lower</strong>';
-    return 'Over the last ' + gaps.length + ' hours in ' + esc(cityName) + ', non-government sources read on average ' + dir +
+    // Where there are no independent ground sensors, the "independent" side is satellite models
+    // only, which can be 2x off. Say so, and don't present the gap as a firm finding.
+    var est = snapshot && snapshot.cities && snapshot.cities[cityName] && snapshot.cities[cityName].independent;
+    var modelOnly = est && est.mode === 'model', weak = est && est.confidence === 'Low';
+    var word = (avg >= 0 ? avg + '% higher' : Math.abs(avg) + '% lower');
+    var dir = weak ? word : '<strong>' + word + '</strong>';
+    var text = 'Over the last ' + gaps.length + ' hours in ' + esc(cityName) + ', ' +
+      (modelOnly ? 'the satellite models' : 'non-government sources') + ' read on average ' + dir +
       ' than the government (CPCB) figure, and higher in ' + higherShare + '% of hours.';
+    if (modelOnly) text += ' <span class="muted">There are no independent ground sensors here, and the models alone can be ' +
+      'twice as high or low as reality, so this is not evidence that the government figure is wrong.</span>';
+    else if (weak) text += ' <span class="muted">Based on very few independent sensors, so treat it with caution.</span>';
+    return text;
   }
 
   function renderHistory(rows, cityName) {
@@ -479,7 +489,8 @@
     });
 
     if (isCity) {
-      loadHistory(loc.name).then(function (rows) { if (current === loc) renderHistory(rows, loc.name); });
+      // After the snapshot, so the summary knows whether this city has independent sensors.
+      Promise.all([loadSnapshot(), loadHistory(loc.name)]).then(function (res) { if (current === loc) renderHistory(res[1], loc.name); });
     }
   }
 
